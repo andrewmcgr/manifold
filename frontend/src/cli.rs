@@ -14,9 +14,7 @@ use crate::calibration::{
 };
 use crate::config::{SlicerConfig, PARAMETER_DOCS};
 use crate::gcode::{
-    expand_gcode_template, format_exclude_object_define, format_moonraker_estimated_time,
-    plan_and_emit_gcode_for_object, render_toolpath_preview_thumbnails, PlannedGcodeResult,
-    PlannedLayerGcode,
+    format_moonraker_estimated_time, plan_and_emit_gcode_for_plate, PlateObjectInput,
 };
 use crate::io::threemf::{save_project_to_3mf, ExportableObject};
 use crate::io::{load_files_into_backend, LoadedObjectData};
@@ -1536,26 +1534,47 @@ pub fn execute_headless_slice(opts: &SliceCommandOptions) -> Result<HeadlessSlic
             );
         }
 
-        let mut planned_objects: Vec<(String, PlannedGcodeResult)> =
+        let mut sliced_objects: Vec<(String, u64, ffi::ObjectToolpathsResult, Transform)> =
             Vec::with_capacity(obj_indices.len());
 
         for &obj_i in &obj_indices {
             let obj = &report.objects[obj_i];
             let tf = obj_transforms[obj_i];
-            let planned = slice_single_loaded_object(obj, tf, &config, opts.quiet)?;
-            summary.total_layers += planned.layers.len();
-            summary.total_extruding_moves += planned.extruding_move_count;
-            summary.total_filament_mm += planned.total_filament_mm;
-            summary.total_filament_grams += planned.total_filament_grams;
-            summary.total_time_s += planned.total_time_s;
-            planned_objects.push((obj.name.clone(), planned));
+            let toolpaths = slice_single_loaded_object_toolpaths(obj, tf, &config, opts.quiet)?;
+            sliced_objects.push((obj.name.clone(), obj.object_id, toolpaths, tf));
         }
 
-        let gcode_text = if planned_objects.len() == 1 {
-            planned_objects.pop().unwrap().1.gcode_text
-        } else {
-            combine_planned_objects_into_plate_gcode(&planned_objects, &config)
-        };
+        if !opts.quiet {
+            let total_paths: usize = sliced_objects
+                .iter()
+                .map(|(_, _, tp, _)| tp.total_path_count as usize)
+                .sum();
+            let total_layers: usize = sliced_objects.iter().map(|(_, _, tp, _)| tp.layers.len()).sum();
+            eprintln!(
+                "  -> Planning unified plate G-code ({:?}) across {} object(s), {} layers ({} paths)...",
+                config.gcode.print_sequence_mode,
+                sliced_objects.len(),
+                total_layers,
+                total_paths
+            );
+        }
+
+        let plate_inputs: Vec<PlateObjectInput<'_>> = sliced_objects
+            .iter()
+            .map(|(name, oid, tp, tf)| PlateObjectInput {
+                name: name.as_str(),
+                object_id: *oid,
+                raw_toolpaths: tp,
+                world_tf: *tf,
+            })
+            .collect();
+        let planned = plan_and_emit_gcode_for_plate(&plate_inputs, &config);
+        summary.total_layers += planned.layers.len();
+        summary.total_extruding_moves += planned.extruding_move_count;
+        summary.total_filament_mm += planned.total_filament_mm;
+        summary.total_filament_grams += planned.total_filament_grams;
+        summary.total_time_s += planned.total_time_s;
+        let gcode_text = planned.gcode_text;
 
         let out_dest = resolve_plate_gcode_output_path(
             opts.output_path.as_deref(),
@@ -1600,12 +1619,12 @@ pub fn execute_headless_slice(opts: &SliceCommandOptions) -> Result<HeadlessSlic
     Ok(summary)
 }
 
-fn slice_single_loaded_object(
+fn slice_single_loaded_object_toolpaths(
     obj: &LoadedObjectData,
     obj_world_tf: Transform,
     config: &SlicerConfig,
     quiet: bool,
-) -> Result<PlannedGcodeResult, String> {
+) -> Result<ffi::ObjectToolpathsResult, String> {
     sync_config_to_backend(config);
 
     // Rotate bed-coordinate nozzle and gravity vectors into object-local OpenVDB coordinates
@@ -1706,21 +1725,7 @@ fn slice_single_loaded_object(
         obj.custom_color_srgba,
     );
 
-    if !quiet {
-        eprintln!(
-            "  -> Planning Klipper G-code across {} non-planar layers ({} paths)...",
-            toolpaths.layers.len(),
-            toolpaths.total_path_count
-        );
-    }
-    let planned = plan_and_emit_gcode_for_object(
-        &obj.name,
-        obj.object_id,
-        &toolpaths,
-        obj_world_tf,
-        config,
-    );
-    Ok(planned)
+    Ok(toolpaths)
 }
 
 fn resolve_plate_gcode_output_path(
@@ -1767,188 +1772,6 @@ fn resolve_plate_gcode_output_path(
     } else {
         parent.join(format!("{default_stem}.gcode"))
     }
-}
-
-/// Combines multiple planned objects on the same build plate into a single Klipper G-code file
-/// with all `EXCLUDE_OBJECT_DEFINE` declarations at the top, a unified Moonraker thumbnail,
-/// start G-code, each object's body moves, end G-code, and combined metadata footer.
-fn combine_planned_objects_into_plate_gcode(
-    planned_objects: &[(String, PlannedGcodeResult)],
-    config: &SlicerConfig,
-) -> String {
-    let mut gcfg = config.gcode.clone();
-    gcfg.sanitize();
-    let active_tool = config.active_tool();
-    let tool_id = active_tool.map(|t| t.id).unwrap_or(0);
-    let nozzle_diam_mm = active_tool
-        .map(|t| t.nozzle_diameter_mm)
-        .unwrap_or(0.40)
-        .max(0.10);
-    let nozzle_temp_c = active_tool.map(|t| t.temperature_celsius).unwrap_or(215.0);
-    let gravity_bed = config.query_gravity_bed(Vec3::ZERO);
-    let up_bed = (-gravity_bed).try_normalize().unwrap_or(Vec3::Z);
-
-    let mut all_layers_for_thumb: Vec<PlannedLayerGcode> = Vec::new();
-    let mut bbox_min = Vec3::splat(f32::MAX);
-    let mut bbox_max = Vec3::splat(f32::MIN);
-    let mut total_layers = 0usize;
-    let mut total_time_s = 0.0f32;
-    let mut total_filament_mm = 0.0f32;
-    let mut total_filament_vol = 0.0f32;
-    let mut total_filament_g = 0.0f32;
-
-    for (_, p) in planned_objects {
-        total_layers += p.layers.len();
-        total_time_s += p.total_time_s;
-        total_filament_mm += p.total_filament_mm;
-        total_filament_vol += p.total_filament_volume_mm3;
-        total_filament_g += p.total_filament_grams;
-        for layer in &p.layers {
-            for seg in &layer.segments {
-                if seg.kind.is_extruding() && seg.delta_e_mm > 1.0e-6 {
-                    bbox_min = bbox_min.min(seg.p0_bed).min(seg.p1_bed);
-                    bbox_max = bbox_max.max(seg.p0_bed).max(seg.p1_bed);
-                }
-            }
-            all_layers_for_thumb.push(layer.clone());
-        }
-    }
-    if !bbox_min.is_finite() || bbox_min.x > bbox_max.x {
-        bbox_min = Vec3::ZERO;
-        bbox_max = Vec3::ZERO;
-    }
-
-    let mut out = String::with_capacity(128 * 1024);
-    out.push_str("; generated by PrusaSlicer 2.8.0-Manifold2 on 2026-10-20 at 00:00:00 UTC\n");
-    if gcfg.emit_thumbnails && !all_layers_for_thumb.is_empty() {
-        out.push_str(&render_toolpath_preview_thumbnails(
-            &all_layers_for_thumb,
-            bbox_min,
-            bbox_max,
-            up_bed,
-        ));
-    }
-    if gcfg.emit_exclude_object {
-        match gcfg.gcode_dialect {
-            crate::config::GcodeDialect::Klipper => {
-                for (_, p) in planned_objects {
-                    out.push_str(&format_exclude_object_define(
-                        &p.exclude_object_name,
-                        p.exclude_object_center_bed,
-                        &p.exclude_object_polygon_bed,
-                    ));
-                    out.push('\n');
-                }
-            }
-            crate::config::GcodeDialect::Prusa => {
-                out.push_str(&format!(
-                    "M486 T{} ; Prusa Buddy object cancellation count\n",
-                    planned_objects.len()
-                ));
-            }
-            crate::config::GcodeDialect::RepRapFirmware => {
-                out.push_str(&format!(
-                    "M486 T{} ; RepRapFirmware object cancellation count\n",
-                    planned_objects.len()
-                ));
-            }
-            crate::config::GcodeDialect::BambuLab => {
-                out.push_str("M624 ; Bambu Lab object cancellation marker\n");
-            }
-        }
-    }
-
-    let start_expanded = expand_gcode_template(
-        &gcfg.start_gcode_template,
-        tool_id,
-        nozzle_temp_c,
-        gcfg.bed_temperature_celsius,
-        nozzle_diam_mm,
-        bbox_min,
-        bbox_max,
-        total_layers,
-    );
-    out.push_str(&start_expanded);
-    if !start_expanded.ends_with('\n') {
-        out.push('\n');
-    }
-    out.push_str("M83 ; Ensure relative extrusion\n");
-
-    // Extract the layer-body section from each object's `gcode_text`
-    for (idx, (obj_name, p)) in planned_objects.iter().enumerate() {
-        out.push_str(&format!("\n; === OBJECT {}: {} ===\n", idx + 1, obj_name));
-        if idx > 0 {
-            let safe_z = (bbox_max.z + gcfg.z_hop_mm.max(2.0)).min(config.bed.height_z);
-            let z_feed = (gcfg.z_hop_speed_mms * 60.0).max(120.0);
-            out.push_str(&format!(
-                "G0 Z{safe_z:.3} F{z_feed:.0} ; Safe inter-object Z clearance\n"
-            ));
-        }
-        if let Some(start_pos) = p.gcode_text.find("\n; --- LAYER ") {
-            let body_slice = &p.gcode_text[start_pos..];
-            let end_pos = body_slice
-                .find("\n; --- END_OF_PRINT_LAYERS ---")
-                .or_else(|| body_slice.find("\n; --- Manifold2 Non-Planar Print End ---"))
-                .or_else(|| body_slice.find("\n; --- Manifold2 5-Axis RRF (XYZ + BC) Print End ---"))
-                .or_else(|| body_slice.find("\n; --- Moonraker / PrusaSlicer Metadata Footer ---"))
-                .unwrap_or(body_slice.len());
-            out.push_str(&body_slice[..end_pos]);
-            out.push('\n');
-        }
-    }
-
-    out.push('\n');
-    let end_expanded = expand_gcode_template(
-        &gcfg.end_gcode_template,
-        tool_id,
-        nozzle_temp_c,
-        gcfg.bed_temperature_celsius,
-        nozzle_diam_mm,
-        bbox_min,
-        bbox_max,
-        total_layers,
-    );
-    out.push_str(&end_expanded);
-    if !end_expanded.ends_with('\n') {
-        out.push('\n');
-    }
-
-    let time_str = format_moonraker_estimated_time(total_time_s);
-    out.push_str(&format!(
-        concat!(
-            "\n; --- Moonraker / PrusaSlicer Metadata Footer ---\n",
-            "; filament used [mm] = {:.2}\n",
-            "; filament used [cm3] = {:.2}\n",
-            "; filament used [g] = {:.2}\n",
-            "; total filament used [g] = {:.2}\n",
-            "; estimated printing time (normal mode) = {}\n",
-            "; first_layer_height = {:.3}\n",
-            "; layer_height = {:.3}\n",
-            "; max_print_height = {:.3}\n",
-            "; total layers count = {}\n",
-            "; nozzle_diameter = {:.2}\n",
-            "; filament_diameter = {:.2}\n",
-            "; filament_type = {}\n",
-            "; filament_settings_id = \"Manifold2 Non-Planar\"\n",
-            "; first_layer_bed_temperature = {:.0}\n",
-            "; first_layer_temperature = {:.0}\n"
-        ),
-        total_filament_mm,
-        total_filament_vol / 1000.0,
-        total_filament_g,
-        total_filament_g,
-        time_str,
-        config.slicing.layer_height.first_layer_mm,
-        config.slicing.layer_height.target_mm,
-        bbox_max.z.max(0.0),
-        total_layers,
-        nozzle_diam_mm,
-        gcfg.filament_diameter_mm,
-        gcfg.filament_type,
-        gcfg.bed_temperature_celsius,
-        nozzle_temp_c,
-    ));
-    out
 }
 
 fn compute_loaded_object_world_aabb(obj: &LoadedObjectData, tf: &Transform) -> (Vec3, Vec3) {
@@ -3173,6 +2996,7 @@ pub fn cmd_calibrate(args: &[String]) -> Result<(), String> {
 mod tests {
     use super::*;
     use crate::bridge::TEST_BACKEND_LOCK;
+    use crate::gcode::plan_and_emit_gcode_for_object;
 
     #[test]
     fn test_profile_json_and_toml_roundtrip_and_partial_merge() {

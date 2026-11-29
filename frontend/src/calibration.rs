@@ -1973,6 +1973,7 @@ pub fn generate_em_calibration_gcode(
             layer_index: layer_idx,
             branch_id: 0,
             isovalue: z_h,
+            object_id: 0,
             segments: builder.segments,
         });
     }
@@ -2338,6 +2339,7 @@ pub fn generate_pa_calibration_gcode(
             layer_index: layer_idx,
             branch_id: 0,
             isovalue: z_h,
+            object_id: 0,
             segments: builder.segments,
         });
     }
@@ -2813,6 +2815,7 @@ pub fn generate_transient_pressure_calibration_gcode(
             layer_index: layer_idx,
             branch_id: 0,
             isovalue: z_h,
+            object_id: 0,
             segments: builder.segments,
         });
     }

@@ -6,7 +6,7 @@ use bevy::prelude::*;
 use crate::bridge::ffi::ObjectToolpathsResult;
 use crate::config::{
     FiveAxisKinematicsMode, GcodeDialect, GcodeProcessConfig, InfillFilamentMode,
-    MachineKinematicsConfig, PurgeMode, SlicerConfig, WallPrintOrder,
+    MachineKinematicsConfig, PrintSequenceMode, PurgeMode, SlicerConfig, WallPrintOrder,
 };
 
 /// Formats a firmware-specific dynamic Pressure Advance command for `dialect`.
@@ -192,6 +192,7 @@ pub struct PlannedLayerGcode {
     pub layer_index: u32,
     pub branch_id: u32,
     pub isovalue: f32,
+    pub object_id: u64,
     pub segments: Vec<PlannedSegment>,
 }
 
@@ -3350,6 +3351,7 @@ fn apply_lever_arm_and_curl_slowdown(
 fn compute_layer_fan_pwm_schedule(
     layer: &PlannedLayerGcode,
     layer_ord: usize,
+    extra_cooling_time_s: f32,
     up_bed: Vec3,
     gcfg: &GcodeProcessConfig,
     tools: &[crate::config::ToolConfig],
@@ -3421,13 +3423,14 @@ fn compute_layer_fan_pwm_schedule(
     let default_max_pct = gcfg.max_fan_speed_percent.clamp(default_min_pct, 100.0);
     let q_ref = (0.65 * gcfg.max_volumetric_flow_mm3s).max(4.0);
 
-    // Total layer time for layer-return thermal boost
-    let layer_time_s: f32 = layer
+    // Total layer time for layer-return thermal boost (including passive cooling while printing other objects)
+    let layer_time_s: f32 = (layer
         .segments
         .iter()
         .map(|s| s.duration_s)
         .sum::<f32>()
-        .max(0.05);
+        + extra_cooling_time_s.max(0.0))
+    .max(0.05);
     let u_layer_time = if layer_time_s < gcfg.target_layer_cooling_time_s {
         ((gcfg.target_layer_cooling_time_s - layer_time_s)
             / gcfg.target_layer_cooling_time_s.max(1.0))
@@ -3765,9 +3768,11 @@ struct NonPlanarPurgeTowerState {
 }
 
 impl NonPlanarPurgeTowerState {
-    fn from_raw_toolpaths(
-        raw_toolpaths: &ObjectToolpathsResult,
-        obj_world_tf: Transform,
+    /// Initializes one shared non-planar purge tower for all printable objects on the build plate,
+    /// sizing its horizontal capacity from the combined toolchanges across objects and placing it
+    /// clear of every object's bed footprint.
+    fn from_plate_toolpaths(
+        objects: &[PlateObjectInput<'_>],
         bed_origin_offset: Vec3,
         basis: BedUpBasis,
         config: &SlicerConfig,
@@ -3780,42 +3785,51 @@ impl NonPlanarPurgeTowerState {
         let mut v_max = f32::MIN;
         let mut h_min = f32::MAX;
 
-        // Estimate toolchanges per layer and total toolchanges across the print so the tower
-        // expands horizontally across the build plate rather than stacking tall vertically!
+        // Per-object UV AABBs so the auto-placed tower avoids colliding with any part on the plate
+        let mut obj_uv_aabbs: Vec<(f32, f32, f32, f32)> = Vec::with_capacity(objects.len());
+
+        // Estimate toolchanges per layer and total toolchanges across all objects on the plate
         let mut peak_swaps_per_layer = 1usize;
         let mut total_estimated_swaps = 0usize;
-        for layer in &raw_toolpaths.layers {
-            let mut layer_tools: Vec<u32> = Vec::new();
-            for path in &layer.paths {
-                for pt in &path.points {
-                    let p_bed =
-                        obj_world_tf.transform_point(Vec3::new(pt.x, pt.y, pt.z)) + bed_origin_offset;
-                    let (u, v, h) = basis.project_uvh(p_bed);
-                    u_min = u_min.min(u);
-                    u_max = u_max.max(u);
-                    v_min = v_min.min(v);
-                    v_max = v_max.max(v);
-                    h_min = h_min.min(h);
+        for obj in objects {
+            let mut ou_min = f32::MAX;
+            let mut ou_max = f32::MIN;
+            let mut ov_min = f32::MAX;
+            let mut ov_max = f32::MIN;
+            for layer in &obj.raw_toolpaths.layers {
+                let mut layer_tools: Vec<u32> = Vec::new();
+                for path in &layer.paths {
+                    for pt in &path.points {
+                        let p_bed = obj.world_tf.transform_point(Vec3::new(pt.x, pt.y, pt.z))
+                            + bed_origin_offset;
+                        let (u, v, h) = basis.project_uvh(p_bed);
+                        u_min = u_min.min(u);
+                        u_max = u_max.max(u);
+                        v_min = v_min.min(v);
+                        v_max = v_max.max(v);
+                        h_min = h_min.min(h);
+                        ou_min = ou_min.min(u);
+                        ou_max = ou_max.max(u);
+                        ov_min = ov_min.min(v);
+                        ov_max = ov_max.max(v);
+                    }
+                    let tid = match path.feature_kind {
+                        7 => config.support_tool().map(|t| t.id).unwrap_or(0),
+                        8 => config.support_interface_tool().map(|t| t.id).unwrap_or(0),
+                        _ => config.tool_id_for_filament_slot(path.filament_slot),
+                    };
+                    if !layer_tools.contains(&tid) {
+                        layer_tools.push(tid);
+                    }
                 }
-                let tid = match path.feature_kind {
-                    7 => config
-                        .support_tool()
-                        .map(|t| t.id)
-                        .unwrap_or(0),
-                    8 => config
-                        .support_interface_tool()
-                        .map(|t| t.id)
-                        .unwrap_or(0),
-                    _ => config.tool_id_for_filament_slot(path.filament_slot),
-                };
-                if !layer_tools.contains(&tid) {
-                    layer_tools.push(tid);
+                if layer_tools.len() >= 2 {
+                    let swaps = layer_tools.len() - 1;
+                    peak_swaps_per_layer = peak_swaps_per_layer.max(swaps);
+                    total_estimated_swaps += swaps;
                 }
             }
-            if layer_tools.len() >= 2 {
-                let swaps = layer_tools.len() - 1;
-                peak_swaps_per_layer = peak_swaps_per_layer.max(swaps);
-                total_estimated_swaps += swaps;
+            if ou_min.is_finite() && ou_min <= ou_max && ov_min <= ov_max {
+                obj_uv_aabbs.push((ou_min, ou_max, ov_min, ov_max));
             }
         }
         if !u_min.is_finite() || u_min > u_max {
@@ -3863,15 +3877,30 @@ impl NonPlanarPurgeTowerState {
             let obj_cu = 0.5 * (u_min + u_max);
             let obj_cv = 0.5 * (v_min + v_max);
             let candidates = [
-                // 1. Rear of object (+V)
+                // 1. Rear of union footprint (+V)
                 (obj_cu, v_max + clearance + 0.5 * depth_v),
-                // 2. Front of object (-V)
+                // 2. Front of union footprint (-V)
                 (obj_cu, v_min - clearance - 0.5 * depth_v),
-                // 3. Right of object (+U)
+                // 3. Right of union footprint (+U)
                 (u_max + clearance + 0.5 * width_u, obj_cv),
-                // 4. Left of object (-U)
+                // 4. Left of union footprint (-U)
                 (u_min - clearance - 0.5 * width_u, obj_cv),
+                // 5. Rear-right / rear-left / front-right / front-left corners outside union
+                (u_max + clearance + 0.5 * width_u, v_max + clearance + 0.5 * depth_v),
+                (u_min - clearance - 0.5 * width_u, v_max + clearance + 0.5 * depth_v),
+                (u_max + clearance + 0.5 * width_u, v_min - clearance - 0.5 * depth_v),
+                (u_min - clearance - 0.5 * width_u, v_min - clearance - 0.5 * depth_v),
             ];
+
+            let overlaps_any_object = |cu: f32, cv: f32| -> bool {
+                let tu0 = cu - 0.5 * width_u - clearance * 0.5;
+                let tu1 = cu + 0.5 * width_u + clearance * 0.5;
+                let tv0 = cv - 0.5 * depth_v - clearance * 0.5;
+                let tv1 = cv + 0.5 * depth_v + clearance * 0.5;
+                obj_uv_aabbs
+                    .iter()
+                    .any(|&(ou0, ou1, ov0, ov1)| tu1 > ou0 && tu0 < ou1 && tv1 > ov0 && tv0 < ov1)
+            };
 
             let mut chosen = candidates[0];
             for &(cu, cv) in &candidates {
@@ -3879,6 +3908,7 @@ impl NonPlanarPurgeTowerState {
                     && cu + 0.5 * width_u <= bed_u_max
                     && cv - 0.5 * depth_v >= bed_v_min
                     && cv + 0.5 * depth_v <= bed_v_max
+                    && !overlaps_any_object(cu, cv)
                 {
                     chosen = (cu, cv);
                     break;
@@ -4352,6 +4382,634 @@ fn schedule_layer_infill_and_purge_chains(
     final_chains
 }
 
+/// Input descriptor for one printable object on a build plate passed to [`plan_and_emit_gcode_for_plate`].
+#[derive(Clone, Copy)]
+pub struct PlateObjectInput<'a> {
+    pub name: &'a str,
+    pub object_id: u64,
+    pub raw_toolpaths: &'a ObjectToolpathsResult,
+    pub world_tf: Transform,
+}
+
+#[derive(Clone, Debug)]
+struct LayerScheduleMeta {
+    h_min_mm: f32,
+    h_max_mm: f32,
+    centroid_uv: Vec2,
+    est_time_s: f32,
+    max_tilt_deg: f32,
+    tool_ids: Vec<u32>,
+}
+
+#[derive(Clone, Debug)]
+struct ObjectScheduleMeta {
+    layers: Vec<LayerScheduleMeta>,
+    hull_uv: Vec<Vec2>,
+    overall_h_max_mm: f32,
+    overall_centroid_uv: Vec2,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ScheduledPlateStep {
+    obj_idx: usize,
+    layer_ord: usize,
+    cooling_wait_s: f32,
+}
+
+/// Computes the 2D convex hull (CCW) of points in the bed `(u, v)` plane.
+fn convex_hull_uv(pts: &[Vec2]) -> Vec<Vec2> {
+    let mut sorted: Vec<Vec2> = pts.iter().copied().filter(|p| p.is_finite()).collect();
+    if sorted.len() <= 1 {
+        return sorted;
+    }
+    sorted.sort_by(|a, b| {
+        a.x.partial_cmp(&b.x)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.y.partial_cmp(&b.y).unwrap_or(std::cmp::Ordering::Equal))
+    });
+    sorted.dedup_by(|a, b| (*a - *b).length_squared() < 1.0e-6);
+    if sorted.len() <= 2 {
+        return sorted;
+    }
+    let cross = |o: Vec2, a: Vec2, b: Vec2| -> f32 {
+        (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x)
+    };
+    let mut lower: Vec<Vec2> = Vec::with_capacity(sorted.len());
+    for &p in &sorted {
+        while lower.len() >= 2 && cross(lower[lower.len() - 2], lower[lower.len() - 1], p) <= 0.0 {
+            lower.pop();
+        }
+        lower.push(p);
+    }
+    let mut upper: Vec<Vec2> = Vec::with_capacity(sorted.len());
+    for &p in sorted.iter().rev() {
+        while upper.len() >= 2 && cross(upper[upper.len() - 2], upper[upper.len() - 1], p) <= 0.0 {
+            upper.pop();
+        }
+        upper.push(p);
+    }
+    lower.pop();
+    upper.pop();
+    lower.extend(upper);
+    lower
+}
+
+#[inline]
+fn point_to_segment_dist_2d(p: Vec2, a: Vec2, b: Vec2) -> f32 {
+    let ab = b - a;
+    let len_sq = ab.length_squared();
+    if len_sq <= 1.0e-10 {
+        return (p - a).length();
+    }
+    let t = ((p - a).dot(ab) / len_sq).clamp(0.0, 1.0);
+    (p - (a + ab * t)).length()
+}
+
+fn point_in_convex_polygon_2d(p: Vec2, poly: &[Vec2]) -> bool {
+    if poly.len() < 3 {
+        return false;
+    }
+    let mut has_pos = false;
+    let mut has_neg = false;
+    for i in 0..poly.len() {
+        let a = poly[i];
+        let b = poly[(i + 1) % poly.len()];
+        let c = (b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x);
+        if c > 1.0e-5 {
+            has_pos = true;
+        } else if c < -1.0e-5 {
+            has_neg = true;
+        }
+        if has_pos && has_neg {
+            return false;
+        }
+    }
+    true
+}
+
+#[inline]
+fn segments_intersect_2d(a0: Vec2, a1: Vec2, b0: Vec2, b1: Vec2) -> bool {
+    let orient = |p: Vec2, q: Vec2, r: Vec2| -> f32 {
+        (q.x - p.x) * (r.y - p.y) - (q.y - p.y) * (r.x - p.x)
+    };
+    let o1 = orient(a0, a1, b0);
+    let o2 = orient(a0, a1, b1);
+    let o3 = orient(b0, b1, a0);
+    let o4 = orient(b0, b1, a1);
+    (o1 * o2 < -1.0e-6) && (o3 * o4 < -1.0e-6)
+}
+
+/// Minimum Euclidean distance in the bed `(u, v)` plane between two convex polygons (`0.0` if touching/overlapping).
+fn convex_polygons_distance_2d(a: &[Vec2], b: &[Vec2]) -> f32 {
+    if a.is_empty() || b.is_empty() {
+        return 0.0;
+    }
+    for &pa in a {
+        if point_in_convex_polygon_2d(pa, b) {
+            return 0.0;
+        }
+    }
+    for &pb in b {
+        if point_in_convex_polygon_2d(pb, a) {
+            return 0.0;
+        }
+    }
+    if a.len() >= 2 && b.len() >= 2 {
+        for i in 0..a.len() {
+            let a0 = a[i];
+            let a1 = a[(i + 1) % a.len()];
+            for j in 0..b.len() {
+                let b0 = b[j];
+                let b1 = b[(j + 1) % b.len()];
+                if segments_intersect_2d(a0, a1, b0, b1) {
+                    return 0.0;
+                }
+            }
+        }
+    }
+    let mut min_d = f32::MAX;
+    for &pa in a {
+        if b.len() == 1 {
+            min_d = min_d.min((pa - b[0]).length());
+        } else {
+            for j in 0..b.len() {
+                let d = point_to_segment_dist_2d(pa, b[j], b[(j + 1) % b.len()]);
+                min_d = min_d.min(d);
+            }
+        }
+    }
+    for &pb in b {
+        if a.len() == 1 {
+            min_d = min_d.min((pb - a[0]).length());
+        } else {
+            for i in 0..a.len() {
+                let d = point_to_segment_dist_2d(pb, a[i], a[(i + 1) % a.len()]);
+                min_d = min_d.min(d);
+            }
+        }
+    }
+    if min_d.is_finite() {
+        min_d
+    } else {
+        0.0
+    }
+}
+
+/// Evaluates the maximum safe height lead `h_lead` (along `up_bed = -gravity_bed`) that an
+/// obstacle object may extend above a neighbor's nozzle tip when horizontally separated by `gap_uv_mm`,
+/// rotating the obstacle test column into the neighbor nozzle's local `NozzleFrame` (`AGENTS.md` Rule 1)
+/// and capping by `gantry_clearance_z_mm`.
+fn compute_safe_height_lead_mm(
+    gap_uv_mm: f32,
+    other_nozzle_max_tilt_deg: f32,
+    tools: &[crate::config::ToolConfig],
+    active_tool_idx: usize,
+    gantry_clearance_z_mm: f32,
+    margin_mm: f32,
+) -> f32 {
+    let eff_gap = (gap_uv_mm - margin_mm).max(0.0);
+    if eff_gap <= 1.0e-3 {
+        return 0.0;
+    }
+
+    let theta = other_nozzle_max_tilt_deg.clamp(0.0, 80.0).to_radians();
+    let (sin_t, cos_t) = theta.sin_cos();
+    let unlimited_gantry = gantry_clearance_z_mm <= 1.0e-3;
+    let cap_h = if unlimited_gantry {
+        1000.0
+    } else {
+        gantry_clearance_z_mm
+    };
+
+    let fallback_tool = crate::config::ToolConfig::default();
+    let active_only = [fallback_tool];
+    let tools_to_check: &[crate::config::ToolConfig] = if tools.is_empty() {
+        &active_only
+    } else if active_tool_idx < tools.len() && tools.len() == 1 {
+        &tools[active_tool_idx..=active_tool_idx]
+    } else {
+        tools
+    };
+
+    let mut min_safe_h = cap_h;
+    for tool in tools_to_check {
+        let is_height_safe = |h: f32| -> bool {
+            for k in 0..=8 {
+                let h_sample = h * (k as f32 / 8.0);
+                let r_local = eff_gap * cos_t - h_sample * sin_t;
+                if r_local < 0.0 {
+                    return false;
+                }
+                let z_local = h_sample * cos_t + eff_gap * sin_t;
+                let r_tool = tool
+                    .clearance_radius_at_z(z_local)
+                    .unwrap_or(0.5 * tool.nozzle_diameter_mm);
+                if r_local < r_tool {
+                    return false;
+                }
+            }
+            true
+        };
+
+        if !is_height_safe(0.0) {
+            return 0.0;
+        }
+        if is_height_safe(cap_h) {
+            continue;
+        }
+        let mut lo = 0.0f32;
+        let mut hi = cap_h;
+        for _ in 0..18 {
+            let mid = 0.5 * (lo + hi);
+            if is_height_safe(mid) {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        min_safe_h = min_safe_h.min(lo);
+    }
+
+    if unlimited_gantry && min_safe_h >= cap_h - 1.0e-3 {
+        cap_h
+    } else {
+        min_safe_h.max(0.0)
+    }
+}
+
+/// Schedules `(obj_idx, layer_ord)` execution order across all objects on a plate according to
+/// `gcfg.print_sequence_mode` (`AdaptiveChunked`, `ByLayer`, or `Sequential`).
+fn schedule_plate_layers(
+    objects: &[ObjectScheduleMeta],
+    config: &SlicerConfig,
+    gcfg: &GcodeProcessConfig,
+    default_tool_id: u32,
+    origin_uv: Vec2,
+) -> Vec<ScheduledPlateStep> {
+    let n = objects.len();
+    let total_steps: usize = objects.iter().map(|o| o.layers.len()).sum();
+    if n == 0 || total_steps == 0 {
+        return Vec::new();
+    }
+
+    if n == 1 {
+        return (0..objects[0].layers.len())
+            .map(|layer_ord| ScheduledPlateStep {
+                obj_idx: 0,
+                layer_ord,
+                cooling_wait_s: 0.0,
+            })
+            .collect();
+    }
+
+    let mut steps = Vec::with_capacity(total_steps);
+
+    match gcfg.print_sequence_mode {
+        PrintSequenceMode::Sequential => {
+            let mut remaining: Vec<usize> = (0..n).filter(|&i| !objects[i].layers.is_empty()).collect();
+            let mut curr_uv = origin_uv;
+            while !remaining.is_empty() {
+                // Low-to-high height ordering, breaking near-ties (< 2.0 mm) by nearest XY/UV neighbor
+                let min_h = remaining
+                    .iter()
+                    .map(|&i| objects[i].overall_h_max_mm)
+                    .fold(f32::MAX, f32::min);
+                let best_pos = remaining
+                    .iter()
+                    .enumerate()
+                    .min_by(|&(_, &ia), &(_, &ib)| {
+                        let a = &objects[ia];
+                        let b = &objects[ib];
+                        let score_a = (a.overall_h_max_mm - min_h) * 20.0
+                            + (a.overall_centroid_uv - curr_uv).length() * 0.25;
+                        let score_b = (b.overall_h_max_mm - min_h) * 20.0
+                            + (b.overall_centroid_uv - curr_uv).length() * 0.25;
+                        score_a
+                            .partial_cmp(&score_b)
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                            .then_with(|| ia.cmp(&ib))
+                    })
+                    .map(|(pos, _)| pos)
+                    .unwrap_or(0);
+                let obj_idx = remaining.remove(best_pos);
+                for layer_ord in 0..objects[obj_idx].layers.len() {
+                    steps.push(ScheduledPlateStep {
+                        obj_idx,
+                        layer_ord,
+                        cooling_wait_s: 0.0,
+                    });
+                }
+                curr_uv = objects[obj_idx].overall_centroid_uv;
+            }
+        }
+        PrintSequenceMode::ByLayer => {
+            let mut next_layer = vec![0usize; n];
+            let mut curr_uv = origin_uv;
+            let mut curr_tool_id = default_tool_id;
+            let mut elapsed_s = 0.0f32;
+            let mut last_printed_at_s = vec![0.0f32; n];
+            let mut has_printed = vec![false; n];
+            let band_tol = (0.75 * config.slicing.layer_height.target_mm).max(0.12);
+
+            while steps.len() < total_steps {
+                let min_h = (0..n)
+                    .filter(|&i| next_layer[i] < objects[i].layers.len())
+                    .map(|i| objects[i].layers[next_layer[i]].h_min_mm)
+                    .fold(f32::MAX, f32::min);
+
+                // Collect and drain all unfinished objects within the lowest elevation band
+                // in serpentine nearest-neighbor order with tool-continuity preference.
+                let mut picked_any_in_band = false;
+                loop {
+                    let best_opt = (0..n)
+                        .filter(|&i| {
+                            next_layer[i] < objects[i].layers.len()
+                                && objects[i].layers[next_layer[i]].h_min_mm <= min_h + band_tol
+                        })
+                        .min_by(|&ia, &ib| {
+                            let la = &objects[ia].layers[next_layer[ia]];
+                            let lb = &objects[ib].layers[next_layer[ib]];
+                            let pen_a = if la.tool_ids.contains(&curr_tool_id) {
+                                0.0
+                            } else {
+                                40.0
+                            };
+                            let pen_b = if lb.tool_ids.contains(&curr_tool_id) {
+                                0.0
+                            } else {
+                                40.0
+                            };
+                            let score_a = (la.centroid_uv - curr_uv).length()
+                                + pen_a
+                                + (la.h_min_mm - min_h) * 8.0;
+                            let score_b = (lb.centroid_uv - curr_uv).length()
+                                + pen_b
+                                + (lb.h_min_mm - min_h) * 8.0;
+                            score_a
+                                .partial_cmp(&score_b)
+                                .unwrap_or(std::cmp::Ordering::Equal)
+                                .then_with(|| ia.cmp(&ib))
+                        });
+
+                    let Some(obj_idx) = best_opt else {
+                        break;
+                    };
+                    picked_any_in_band = true;
+                    let layer_ord = next_layer[obj_idx];
+                    let lmeta = &objects[obj_idx].layers[layer_ord];
+                    let wait_s = if has_printed[obj_idx] {
+                        (elapsed_s - last_printed_at_s[obj_idx]).max(0.0)
+                    } else {
+                        0.0
+                    };
+                    steps.push(ScheduledPlateStep {
+                        obj_idx,
+                        layer_ord,
+                        cooling_wait_s: wait_s,
+                    });
+                    elapsed_s += lmeta.est_time_s;
+                    last_printed_at_s[obj_idx] = elapsed_s;
+                    has_printed[obj_idx] = true;
+                    curr_uv = lmeta.centroid_uv;
+                    if !lmeta.tool_ids.is_empty() && !lmeta.tool_ids.contains(&curr_tool_id) {
+                        curr_tool_id = *lmeta.tool_ids.last().unwrap_or(&curr_tool_id);
+                    }
+                    next_layer[obj_idx] += 1;
+                }
+
+                if !picked_any_in_band {
+                    // Fallback safety: advance absolute lowest unfinished layer
+                    if let Some(obj_idx) = (0..n)
+                        .filter(|&i| next_layer[i] < objects[i].layers.len())
+                        .min_by(|&ia, &ib| {
+                            objects[ia].layers[next_layer[ia]]
+                                .h_min_mm
+                                .partial_cmp(&objects[ib].layers[next_layer[ib]].h_min_mm)
+                                .unwrap_or(std::cmp::Ordering::Equal)
+                        })
+                    {
+                        let layer_ord = next_layer[obj_idx];
+                        let lmeta = &objects[obj_idx].layers[layer_ord];
+                        steps.push(ScheduledPlateStep {
+                            obj_idx,
+                            layer_ord,
+                            cooling_wait_s: 0.0,
+                        });
+                        elapsed_s += lmeta.est_time_s;
+                        last_printed_at_s[obj_idx] = elapsed_s;
+                        has_printed[obj_idx] = true;
+                        curr_uv = lmeta.centroid_uv;
+                        next_layer[obj_idx] += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+        PrintSequenceMode::AdaptiveChunked => {
+            // Pairwise horizontal gap & safe height lead `safe_lead[cand][other]`
+            let mut safe_lead = vec![vec![0.0f32; n]; n];
+            let max_chunk_cap = if gcfg.max_chunk_height_mm > 1.0e-3 {
+                gcfg.max_chunk_height_mm
+            } else {
+                f32::MAX
+            };
+            for i in 0..n {
+                let obj_max_tilt_i = objects[i]
+                    .layers
+                    .iter()
+                    .map(|l| l.max_tilt_deg)
+                    .fold(0.0f32, f32::max);
+                for j in (i + 1)..n {
+                    let gap_uv = convex_polygons_distance_2d(&objects[i].hull_uv, &objects[j].hull_uv);
+                    let obj_max_tilt_j = objects[j]
+                        .layers
+                        .iter()
+                        .map(|l| l.max_tilt_deg)
+                        .fold(0.0f32, f32::max);
+                    // When printing `i` ahead of `j`, `j`'s toolhead visits next -> use `j`'s tilt
+                    let lead_i_over_j = compute_safe_height_lead_mm(
+                        gap_uv,
+                        obj_max_tilt_j,
+                        &config.tools,
+                        config.active_tool_index,
+                        gcfg.gantry_clearance_z_mm,
+                        1.5,
+                    )
+                    .min(max_chunk_cap);
+                    let lead_j_over_i = compute_safe_height_lead_mm(
+                        gap_uv,
+                        obj_max_tilt_i,
+                        &config.tools,
+                        config.active_tool_index,
+                        gcfg.gantry_clearance_z_mm,
+                        1.5,
+                    )
+                    .min(max_chunk_cap);
+                    safe_lead[i][j] = lead_i_over_j;
+                    safe_lead[j][i] = lead_j_over_i;
+                }
+            }
+
+            let mut next_layer = vec![0usize; n];
+            let mut curr_obj: Option<usize> = None;
+            let mut chunk_start_h = 0.0f32;
+            let mut last_layer_est_time_s = f32::MAX;
+            let mut last_layer_ord = 0usize;
+            let mut curr_uv = origin_uv;
+            let mut curr_tool_id = default_tool_id;
+            let mut elapsed_s = 0.0f32;
+            let mut last_printed_at_s = vec![0.0f32; n];
+            let mut has_printed = vec![false; n];
+
+            let is_eligible = |cand: usize, next_layer: &[usize]| -> bool {
+                let l_idx = next_layer[cand];
+                if l_idx >= objects[cand].layers.len() {
+                    return false;
+                }
+                let cand_meta = &objects[cand].layers[l_idx];
+                for other in 0..n {
+                    if other == cand || next_layer[other] >= objects[other].layers.len() {
+                        continue;
+                    }
+                    let other_h_min = objects[other].layers[next_layer[other]].h_min_mm;
+                    let lead = safe_lead[cand][other];
+                    if cand_meta.h_max_mm > other_h_min + lead + 1.0e-3
+                        && cand_meta.h_min_mm > other_h_min + 0.05
+                    {
+                        return false;
+                    }
+                }
+                true
+            };
+
+            while steps.len() < total_steps {
+                let mut chosen_obj: Option<usize> = None;
+                let mut switched = false;
+
+                if let Some(c) = curr_obj {
+                    if next_layer[c] < objects[c].layers.len() && is_eligible(c, &next_layer) {
+                        let cand_meta = &objects[c].layers[next_layer[c]];
+                        let other_elig_exists =
+                            (0..n).any(|o| o != c && is_eligible(o, &next_layer));
+                        let chunk_cap_hit = gcfg.max_chunk_height_mm > 1.0e-3
+                            && (cand_meta.h_max_mm - chunk_start_h) > gcfg.max_chunk_height_mm
+                            && other_elig_exists;
+                        let cooling_hop_hit = gcfg.interleave_cooling_hop
+                            && last_layer_ord > 0
+                            && last_layer_est_time_s < gcfg.target_layer_cooling_time_s
+                            && other_elig_exists;
+                        if !chunk_cap_hit && !cooling_hop_hit {
+                            chosen_obj = Some(c);
+                        }
+                    }
+                }
+
+                if chosen_obj.is_none() {
+                    switched = true;
+                    let eligible_list: Vec<usize> =
+                        (0..n).filter(|&i| is_eligible(i, &next_layer)).collect();
+                    let exclude_curr = curr_obj.filter(|&c| eligible_list.iter().any(|&o| o != c));
+                    let pool: Vec<usize> = if let Some(c) = exclude_curr {
+                        eligible_list.into_iter().filter(|&o| o != c).collect()
+                    } else {
+                        eligible_list
+                    };
+
+                    if curr_obj.is_none() && !pool.is_empty() {
+                        // Start with the shortest overall object so it can finish cleanly when clearance allows
+                        chosen_obj = pool.into_iter().min_by(|&ia, &ib| {
+                            objects[ia]
+                                .overall_h_max_mm
+                                .partial_cmp(&objects[ib].overall_h_max_mm)
+                                .unwrap_or(std::cmp::Ordering::Equal)
+                                .then_with(|| {
+                                    (objects[ia].overall_centroid_uv - origin_uv)
+                                        .length()
+                                        .partial_cmp(&(objects[ib].overall_centroid_uv - origin_uv).length())
+                                        .unwrap_or(std::cmp::Ordering::Equal)
+                                })
+                                .then_with(|| ia.cmp(&ib))
+                        });
+                    } else if !pool.is_empty() {
+                        let min_elig_h = pool
+                            .iter()
+                            .map(|&i| objects[i].layers[next_layer[i]].h_min_mm)
+                            .fold(f32::MAX, f32::min);
+                        chosen_obj = pool.into_iter().min_by(|&ia, &ib| {
+                            let la = &objects[ia].layers[next_layer[ia]];
+                            let lb = &objects[ib].layers[next_layer[ib]];
+                            let pen_a = if la.tool_ids.contains(&curr_tool_id) {
+                                0.0
+                            } else {
+                                35.0
+                            };
+                            let pen_b = if lb.tool_ids.contains(&curr_tool_id) {
+                                0.0
+                            } else {
+                                35.0
+                            };
+                            let score_a = (la.h_min_mm - min_elig_h) * 20.0
+                                + pen_a
+                                + (la.centroid_uv - curr_uv).length();
+                            let score_b = (lb.h_min_mm - min_elig_h) * 20.0
+                                + pen_b
+                                + (lb.centroid_uv - curr_uv).length();
+                            score_a
+                                .partial_cmp(&score_b)
+                                .unwrap_or(std::cmp::Ordering::Equal)
+                                .then_with(|| ia.cmp(&ib))
+                        });
+                    } else {
+                        // Fallback if no candidate met strict clearance tolerance: pick lowest unfinished layer
+                        chosen_obj = (0..n)
+                            .filter(|&i| next_layer[i] < objects[i].layers.len())
+                            .min_by(|&ia, &ib| {
+                                objects[ia].layers[next_layer[ia]]
+                                    .h_min_mm
+                                    .partial_cmp(&objects[ib].layers[next_layer[ib]].h_min_mm)
+                                    .unwrap_or(std::cmp::Ordering::Equal)
+                                    .then_with(|| ia.cmp(&ib))
+                            });
+                    }
+                }
+
+                let Some(obj_idx) = chosen_obj else {
+                    break;
+                };
+                let layer_ord = next_layer[obj_idx];
+                let lmeta = &objects[obj_idx].layers[layer_ord];
+                if switched || curr_obj != Some(obj_idx) {
+                    chunk_start_h = lmeta.h_min_mm;
+                }
+                let wait_s = if has_printed[obj_idx] && curr_obj != Some(obj_idx) {
+                    (elapsed_s - last_printed_at_s[obj_idx]).max(0.0)
+                } else {
+                    0.0
+                };
+                steps.push(ScheduledPlateStep {
+                    obj_idx,
+                    layer_ord,
+                    cooling_wait_s: wait_s,
+                });
+                elapsed_s += lmeta.est_time_s;
+                last_printed_at_s[obj_idx] = elapsed_s;
+                has_printed[obj_idx] = true;
+                curr_obj = Some(obj_idx);
+                last_layer_est_time_s = lmeta.est_time_s;
+                last_layer_ord = layer_ord;
+                curr_uv = lmeta.centroid_uv;
+                if !lmeta.tool_ids.is_empty() && !lmeta.tool_ids.contains(&curr_tool_id) {
+                    curr_tool_id = *lmeta.tool_ids.last().unwrap_or(&curr_tool_id);
+                }
+                next_layer[obj_idx] += 1;
+            }
+        }
+    }
+
+    steps
+}
+
 /// Executes the complete Toolpath-to-Gcode planning & emission pipeline on `raw_toolpaths`.
 pub fn plan_and_emit_gcode(
     raw_toolpaths: &ObjectToolpathsResult,
@@ -4389,6 +5047,87 @@ pub fn plan_and_emit_gcode_for_object_with_progress(
     config: &SlicerConfig,
     progress_cb: Option<&(dyn Fn(f32, &str) + Send + Sync)>,
 ) -> PlannedGcodeResult {
+    let single = [PlateObjectInput {
+        name: object_name,
+        object_id,
+        raw_toolpaths,
+        world_tf: obj_world_tf,
+    }];
+    plan_and_emit_gcode_core(&single, config, true, progress_cb)
+}
+
+/// Plans and emits unified plate-level G-code across all printable objects on the build plate
+/// using `config.gcode.print_sequence_mode` (`AdaptiveChunked`, `ByLayer`, or `Sequential`).
+pub fn plan_and_emit_gcode_for_plate(
+    objects: &[PlateObjectInput<'_>],
+    config: &SlicerConfig,
+) -> PlannedGcodeResult {
+    plan_and_emit_gcode_for_plate_with_progress(objects, config, None)
+}
+
+/// Plans and emits unified plate-level G-code across all printable objects on the build plate
+/// with live progress notifications.
+pub fn plan_and_emit_gcode_for_plate_with_progress(
+    objects: &[PlateObjectInput<'_>],
+    config: &SlicerConfig,
+    progress_cb: Option<&(dyn Fn(f32, &str) + Send + Sync)>,
+) -> PlannedGcodeResult {
+    plan_and_emit_gcode_core(objects, config, false, progress_cb)
+}
+
+fn empty_planned_gcode_result() -> PlannedGcodeResult {
+    PlannedGcodeResult {
+        layers: Vec::new(),
+        gcode_text: String::new(),
+        total_time_s: 0.0,
+        total_filament_mm: 0.0,
+        total_filament_volume_mm3: 0.0,
+        total_filament_grams: 0.0,
+        bbox_min_bed: Vec3::ZERO,
+        bbox_max_bed: Vec3::ZERO,
+        exclude_object_name: String::new(),
+        exclude_object_center_bed: [0.0, 0.0],
+        exclude_object_polygon_bed: Vec::new(),
+        extruding_move_count: 0,
+        travel_move_count: 0,
+        retract_count: 0,
+        toolchange_count: 0,
+        min_speed_mms: 0.0,
+        max_speed_mms: 0.0,
+        min_accel_mms2: 0.0,
+        max_accel_mms2: 0.0,
+        min_flow_mm3s: 0.0,
+        max_flow_mm3s: 0.0,
+        min_flow_mult: 1.0,
+        max_flow_mult: 1.0,
+        min_pa_s: 0.0,
+        max_pa_s: 0.0,
+        min_pressure_mm3s: 0.0,
+        max_pressure_mm3s: 0.0,
+        min_width_mm: 0.0,
+        max_width_mm: 0.0,
+        min_height_mm: 0.0,
+        max_height_mm: 0.0,
+        min_tool_iso_angle_deg: 0.0,
+        max_tool_iso_angle_deg: 0.0,
+        min_sdf_mm: -2.0,
+        max_sdf_mm: 0.5,
+    }
+}
+
+fn plan_and_emit_gcode_core(
+    objects: &[PlateObjectInput<'_>],
+    config: &SlicerConfig,
+    single_obj_local_space: bool,
+    progress_cb: Option<&(dyn Fn(f32, &str) + Send + Sync)>,
+) -> PlannedGcodeResult {
+    if objects.is_empty()
+        || objects
+            .iter()
+            .all(|o| o.raw_toolpaths.layers.is_empty())
+    {
+        return empty_planned_gcode_result();
+    }
     if let Some(cb) = progress_cb {
         cb(0.02, "Preparing non-planar toolpath chains...");
     }
@@ -4489,14 +5228,12 @@ pub fn plan_and_emit_gcode_for_object_with_progress(
     let up_bed = (-gravity_bed).try_normalize().unwrap_or(Vec3::Z);
     let bed_basis = BedUpBasis::from_up_bed(up_bed);
     let mut height_map = PrintedHeightMap::new(bed_basis);
-    let mut footprint_profile: Option<BedFootprintProfile> = None;
 
     // Viewport scene places (0, 0) at the center of the build plate (`[-width_x/2 .. +width_x/2]`),
     // whereas rectangular printers expect G-code (0, 0) at the front-left corner (`[0 .. width_x]`).
     let bed_origin_offset = config.scene_to_gcode_offset();
-    let mut purge_tower = NonPlanarPurgeTowerState::from_raw_toolpaths(
-        raw_toolpaths,
-        obj_world_tf,
+    let mut purge_tower = NonPlanarPurgeTowerState::from_plate_toolpaths(
+        objects,
         bed_origin_offset,
         bed_basis,
         config,
@@ -4504,13 +5241,29 @@ pub fn plan_and_emit_gcode_for_object_with_progress(
         nozzle_diam_mm,
     );
 
-    let inv_world_mat = obj_world_tf.compute_matrix().inverse();
-    let to_local_pos =
-        |p_bed: Vec3| -> Vec3 { inv_world_mat.transform_point3(p_bed - bed_origin_offset) };
-    let to_local_dir = |d_bed: Vec3| -> Vec3 {
-        (obj_world_tf.rotation.inverse() * d_bed)
-            .try_normalize()
-            .unwrap_or(Vec3::Z)
+    let inv_world_mats: Vec<Mat4> = objects
+        .iter()
+        .map(|o| o.world_tf.compute_matrix().inverse())
+        .collect();
+    let inv_world_rots: Vec<Quat> = objects
+        .iter()
+        .map(|o| o.world_tf.rotation.inverse())
+        .collect();
+    let map_local_pos = |obj_idx: usize, p_bed: Vec3| -> Vec3 {
+        if single_obj_local_space {
+            inv_world_mats[obj_idx].transform_point3(p_bed - bed_origin_offset)
+        } else {
+            p_bed - bed_origin_offset
+        }
+    };
+    let map_local_dir = |obj_idx: usize, d_bed: Vec3| -> Vec3 {
+        if single_obj_local_space {
+            (inv_world_rots[obj_idx] * d_bed)
+                .try_normalize()
+                .unwrap_or(Vec3::Z)
+        } else {
+            d_bed.try_normalize().unwrap_or(up_bed)
+        }
     };
 
     let filament_area_mm2 =
@@ -4629,8 +5382,11 @@ pub fn plan_and_emit_gcode_for_object_with_progress(
         }
     };
 
-    let num_layers = raw_toolpaths.layers.len();
-    let mut planned_layers: Vec<PlannedLayerGcode> = Vec::with_capacity(num_layers);
+    let total_raw_layers: usize = objects
+        .iter()
+        .map(|o| o.raw_toolpaths.layers.len())
+        .sum();
+    let mut planned_layers: Vec<PlannedLayerGcode> = Vec::with_capacity(total_raw_layers);
     let mut curr_nozzle_bed: Option<Vec3> = None;
     let mut curr_nozzle_axis_bed = Vec3::from_array(config.machine.nozzle_axis_bed)
         .try_normalize()
@@ -4645,163 +5401,166 @@ pub fn plan_and_emit_gcode_for_object_with_progress(
 
     // 1. Convert raw FFI paths into bed-space `WorkingChain`s, simplify walls, smooth nozzle
     //    orientations, compensate wall geometry, AND order layer chains (`order_layer_chains`)
-    //    in parallel across worker threads!
-    let prep_single_layer =
-        |layer_ord: usize, raw_layer: &crate::bridge::ffi::LayerToolpaths| -> Vec<WorkingChain> {
-            let is_first_layer = layer_ord == 0;
-            let mut chains: Vec<WorkingChain> = Vec::with_capacity(raw_layer.paths.len());
-            for raw_path in &raw_layer.paths {
-                if raw_path.points.len() < 2 {
-                    continue;
-                }
-                let base_kind = PlannedMoveKind::from_feature_kind(raw_path.feature_kind);
-                let pts: Vec<WorkingVertex> = raw_path
-                    .points
-                    .iter()
-                    .map(|pt| {
-                        let p_local = Vec3::new(pt.x, pt.y, pt.z);
-                        let n_local = Vec3::new(pt.nx, pt.ny, pt.nz)
-                            .try_normalize()
-                            .unwrap_or(Vec3::Z);
-                        let p_bed = obj_world_tf.transform_point(p_local) + bed_origin_offset;
-                        let n_bed = (obj_world_tf.rotation * n_local)
-                            .try_normalize()
-                            .unwrap_or(up_bed);
-                        WorkingVertex {
-                            pos_bed: p_bed,
-                            nozzle_bed: n_bed,
-                            width_mm: pt.width_mm.max(0.08),
-                            height_mm: pt.height_mm.max(0.02),
-                            flow_rate_mult: 1.0,
-                            kind_override: None,
-                            tool_iso_angle_deg: if pt.tool_iso_angle_deg.is_finite() {
-                                pt.tool_iso_angle_deg.max(0.0)
-                            } else {
-                                0.0
-                            },
-                            uses_surface_normal: pt.uses_surface_normal,
-                            sdf_mm: if pt.sdf_mm.is_finite() { pt.sdf_mm } else { 0.0 },
-                        }
-                    })
-                    .collect();
-
-                let mut resolved_slot = raw_path.filament_slot;
-                match base_kind {
-                    PlannedMoveKind::Support => {
-                        if config.slicing.support_tool_index.is_some() {
-                            resolved_slot = crate::color_optics::encode_direct_tool_slot(
-                                config.support_tool_index_resolved(),
-                            );
-                        }
-                    }
-                    PlannedMoveKind::SupportInterface => {
-                        if config.slicing.support_interface_tool_index.is_some()
-                            || config.slicing.support_tool_index.is_some()
-                        {
-                            resolved_slot = crate::color_optics::encode_direct_tool_slot(
-                                config.support_interface_tool_index_resolved(),
-                            );
-                        }
-                    }
-                    PlannedMoveKind::SparseInfill => match config.slicing.infill_filament_mode {
-                        InfillFilamentMode::SingleTool(t_idx) => {
-                            resolved_slot = crate::color_optics::encode_direct_tool_slot(
-                                t_idx.min(config.tools.len().saturating_sub(1)),
-                            );
-                        }
-                        InfillFilamentMode::FilamentSlot(s_idx) => {
-                            if crate::color_optics::decode_direct_tool_slot(resolved_slot).is_none()
-                            {
-                                resolved_slot = s_idx;
-                            }
-                        }
-                        InfillFilamentMode::FollowObject
-                        | InfillFilamentMode::AutoPurgeIntoInfill => {}
-                    },
-                    _ => {}
-                }
-
-                let mut wc = WorkingChain {
-                    pts,
-                    base_kind,
-                    wall_index: raw_path.wall_index,
-                    is_closed: raw_path.is_closed,
-                    filament_slot: resolved_slot,
-                };
-                let tm = lookup_tool_for_slot(wc.filament_slot, base_kind);
-                simplify_working_chain(&mut wc, 0.04 * tm.nozzle_diam_mm);
-                smooth_chain_nozzle_orientations(
-                    &mut wc,
-                    mcfg.orientation_smoothing_window_mm,
-                    tm.max_tilt_deg,
-                    up_bed,
-                );
-                let nom_spd = if is_first_layer {
-                    gcfg.first_layer_speed_mms
-                } else {
-                    gcfg.outer_wall_speed_mms
-                };
-                compensate_wall_geometry(
-                    &mut wc,
-                    tm.nozzle_diam_mm,
-                    config.slicing.outer_wall_width.target_mm,
-                    up_bed,
-                    &tm.fluid,
-                    nom_spd,
-                    gcfg.enable_flat_nozzle_comp,
-                );
-                chains.push(wc);
+    //    in parallel across all objects and worker threads!
+    let prep_single_layer = |obj_idx: usize,
+                             layer_ord: usize,
+                             raw_layer: &crate::bridge::ffi::LayerToolpaths|
+     -> Vec<WorkingChain> {
+        let obj = &objects[obj_idx];
+        let is_first_layer = layer_ord == 0;
+        let mut chains: Vec<WorkingChain> = Vec::with_capacity(raw_layer.paths.len());
+        for raw_path in &raw_layer.paths {
+            if raw_path.points.len() < 2 {
+                continue;
             }
-            let approx_start_ref = if layer_ord == 0 {
-                bed_origin_offset
-            } else {
-                raw_toolpaths
-                    .layers
-                    .get(layer_ord - 1)
-                    .and_then(|prev_l| prev_l.paths.last())
-                    .and_then(|prev_p| prev_p.points.last())
-                    .map(|pt| {
-                        obj_world_tf.transform_point(Vec3::new(pt.x, pt.y, pt.z))
-                            + bed_origin_offset
-                    })
-                    .unwrap_or(bed_origin_offset)
-            };
-            order_layer_chains(
-                chains,
-                gcfg.wall_print_order,
-                approx_start_ref,
-                gcfg.z_travel_penalty,
-                up_bed,
-            )
-        };
+            let base_kind = PlannedMoveKind::from_feature_kind(raw_path.feature_kind);
+            let pts: Vec<WorkingVertex> = raw_path
+                .points
+                .iter()
+                .map(|pt| {
+                    let p_local = Vec3::new(pt.x, pt.y, pt.z);
+                    let n_local = Vec3::new(pt.nx, pt.ny, pt.nz)
+                        .try_normalize()
+                        .unwrap_or(Vec3::Z);
+                    let p_bed = obj.world_tf.transform_point(p_local) + bed_origin_offset;
+                    let n_bed = (obj.world_tf.rotation * n_local)
+                        .try_normalize()
+                        .unwrap_or(up_bed);
+                    WorkingVertex {
+                        pos_bed: p_bed,
+                        nozzle_bed: n_bed,
+                        width_mm: pt.width_mm.max(0.08),
+                        height_mm: pt.height_mm.max(0.02),
+                        flow_rate_mult: 1.0,
+                        kind_override: None,
+                        tool_iso_angle_deg: if pt.tool_iso_angle_deg.is_finite() {
+                            pt.tool_iso_angle_deg.max(0.0)
+                        } else {
+                            0.0
+                        },
+                        uses_surface_normal: pt.uses_surface_normal,
+                        sdf_mm: if pt.sdf_mm.is_finite() { pt.sdf_mm } else { 0.0 },
+                    }
+                })
+                .collect();
 
+            let mut resolved_slot = raw_path.filament_slot;
+            match base_kind {
+                PlannedMoveKind::Support => {
+                    if config.slicing.support_tool_index.is_some() {
+                        resolved_slot = crate::color_optics::encode_direct_tool_slot(
+                            config.support_tool_index_resolved(),
+                        );
+                    }
+                }
+                PlannedMoveKind::SupportInterface => {
+                    if config.slicing.support_interface_tool_index.is_some()
+                        || config.slicing.support_tool_index.is_some()
+                    {
+                        resolved_slot = crate::color_optics::encode_direct_tool_slot(
+                            config.support_interface_tool_index_resolved(),
+                        );
+                    }
+                }
+                PlannedMoveKind::SparseInfill => match config.slicing.infill_filament_mode {
+                    InfillFilamentMode::SingleTool(t_idx) => {
+                        resolved_slot = crate::color_optics::encode_direct_tool_slot(
+                            t_idx.min(config.tools.len().saturating_sub(1)),
+                        );
+                    }
+                    InfillFilamentMode::FilamentSlot(s_idx) => {
+                        if crate::color_optics::decode_direct_tool_slot(resolved_slot).is_none() {
+                            resolved_slot = s_idx;
+                        }
+                    }
+                    InfillFilamentMode::FollowObject
+                    | InfillFilamentMode::AutoPurgeIntoInfill => {}
+                },
+                _ => {}
+            }
+
+            let mut wc = WorkingChain {
+                pts,
+                base_kind,
+                wall_index: raw_path.wall_index,
+                is_closed: raw_path.is_closed,
+                filament_slot: resolved_slot,
+            };
+            let tm = lookup_tool_for_slot(wc.filament_slot, base_kind);
+            simplify_working_chain(&mut wc, 0.04 * tm.nozzle_diam_mm);
+            smooth_chain_nozzle_orientations(
+                &mut wc,
+                mcfg.orientation_smoothing_window_mm,
+                tm.max_tilt_deg,
+                up_bed,
+            );
+            let nom_spd = if is_first_layer {
+                gcfg.first_layer_speed_mms
+            } else {
+                gcfg.outer_wall_speed_mms
+            };
+            compensate_wall_geometry(
+                &mut wc,
+                tm.nozzle_diam_mm,
+                config.slicing.outer_wall_width.target_mm,
+                up_bed,
+                &tm.fluid,
+                nom_spd,
+                gcfg.enable_flat_nozzle_comp,
+            );
+            chains.push(wc);
+        }
+        let approx_start_ref = if layer_ord == 0 {
+            bed_origin_offset
+        } else {
+            obj.raw_toolpaths
+                .layers
+                .get(layer_ord - 1)
+                .and_then(|prev_l| prev_l.paths.last())
+                .and_then(|prev_p| prev_p.points.last())
+                .map(|pt| {
+                    obj.world_tf.transform_point(Vec3::new(pt.x, pt.y, pt.z)) + bed_origin_offset
+                })
+                .unwrap_or(bed_origin_offset)
+        };
+        order_layer_chains(
+            chains,
+            gcfg.wall_print_order,
+            approx_start_ref,
+            gcfg.z_travel_penalty,
+            up_bed,
+        )
+    };
+
+    let flat_tasks: Vec<(usize, usize)> = objects
+        .iter()
+        .enumerate()
+        .flat_map(|(oi, o)| (0..o.raw_toolpaths.layers.len()).map(move |lo| (oi, lo)))
+        .collect();
     let num_threads = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(4)
-        .min(num_layers.max(1));
-    let mut prepared_layer_chains: Vec<Vec<WorkingChain>> = if num_threads <= 1 || num_layers < 8 {
-        raw_toolpaths
-            .layers
+        .min(total_raw_layers.max(1));
+
+    let flat_prepared: Vec<Vec<WorkingChain>> = if num_threads <= 1 || total_raw_layers < 8 {
+        flat_tasks
             .iter()
-            .enumerate()
-            .map(|(idx, l)| prep_single_layer(idx, l))
+            .map(|&(oi, lo)| prep_single_layer(oi, lo, &objects[oi].raw_toolpaths.layers[lo]))
             .collect()
     } else {
-        let chunk_size = num_layers.div_ceil(num_threads);
+        let chunk_size = total_raw_layers.div_ceil(num_threads);
         std::thread::scope(|s| {
             let mut handles = Vec::with_capacity(num_threads);
-            for (chunk_idx, chunk) in raw_toolpaths.layers.chunks(chunk_size).enumerate() {
-                let base_idx = chunk_idx * chunk_size;
+            for chunk in flat_tasks.chunks(chunk_size) {
                 let prep_ref = &prep_single_layer;
                 handles.push(s.spawn(move || {
                     chunk
                         .iter()
-                        .enumerate()
-                        .map(|(rel, l)| prep_ref(base_idx + rel, l))
+                        .map(|&(oi, lo)| prep_ref(oi, lo, &objects[oi].raw_toolpaths.layers[lo]))
                         .collect::<Vec<_>>()
                 }));
             }
-            let mut all = Vec::with_capacity(num_layers);
+            let mut all = Vec::with_capacity(total_raw_layers);
             for h in handles {
                 if let Ok(mut part) = h.join() {
                     all.append(&mut part);
@@ -4811,56 +5570,195 @@ pub fn plan_and_emit_gcode_for_object_with_progress(
         })
     };
 
-    if let Some(cb) = progress_cb {
-        cb(0.22, &format!("Ordering & planning {num_layers} non-planar layers..."));
+    let mut prepared_by_obj: Vec<Vec<Vec<WorkingChain>>> = objects
+        .iter()
+        .map(|o| Vec::with_capacity(o.raw_toolpaths.layers.len()))
+        .collect();
+    for (&(oi, _), chains) in flat_tasks.iter().zip(flat_prepared.into_iter()) {
+        prepared_by_obj[oi].push(chains);
     }
 
-    for (layer_ord, raw_layer) in raw_toolpaths.layers.iter().enumerate() {
-        let is_first_layer = layer_ord == 0;
-        if let Some(cb) = progress_cb {
-            if layer_ord % 4 == 0 || layer_ord + 1 == num_layers {
-                let frac = 0.22 + 0.42 * ((layer_ord + 1) as f32 / (num_layers.max(1) as f32));
-                cb(
-                    frac,
-                    &format!(
-                        "Planning G-code & purges (Layer {}/{num_layers})...",
-                        layer_ord + 1
-                    ),
-                );
-            }
-        }
-        let mut ordered_chains = if layer_ord < prepared_layer_chains.len() {
-            std::mem::take(&mut prepared_layer_chains[layer_ord])
-        } else {
-            Vec::new()
-        };
+    // Compute per-object bed footprint profiles, prepend each object's Layer 0 brim,
+    // and collect geometric/kinematic metadata for the plate-level scheduler.
+    let mut obj_footprints: Vec<Option<BedFootprintProfile>> = Vec::with_capacity(objects.len());
+    let mut schedule_metas: Vec<ObjectScheduleMeta> = Vec::with_capacity(objects.len());
+    let (orig_u, orig_v, _) = bed_basis.project_uvh(bed_origin_offset);
 
-        // On Layer 0, compute the bed contact footprint and prepend outward concentric brim loops
-        // if explicit brim or auto-brim is active.
-        if is_first_layer {
+    for (oi, obj) in objects.iter().enumerate() {
+        let fp = if let Some(first_chains) = prepared_by_obj[oi].first_mut() {
             let fp = BedFootprintProfile::from_raw_toolpaths(
-                raw_toolpaths,
-                obj_world_tf,
+                obj.raw_toolpaths,
+                obj.world_tf,
                 bed_origin_offset,
                 bed_basis,
-                &ordered_chains,
+                first_chains,
             );
             let mut brim_chains = generate_first_layer_brim_chains(
-                &ordered_chains,
+                first_chains,
                 &fp,
-                raw_toolpaths.layers.len(),
+                obj.raw_toolpaths.layers.len(),
                 &gcfg,
                 config.slicing.outer_wall_width.target_mm,
                 config.slicing.layer_height.first_layer_mm,
             );
             if !brim_chains.is_empty() {
-                brim_chains.append(&mut ordered_chains);
-                ordered_chains = brim_chains;
+                brim_chains.append(first_chains);
+                *first_chains = brim_chains;
             }
-            footprint_profile = Some(fp);
+            Some(fp)
+        } else {
+            None
+        };
+        obj_footprints.push(fp);
+
+        let mut all_uv_pts: Vec<Vec2> = Vec::new();
+        let mut layer_metas: Vec<LayerScheduleMeta> =
+            Vec::with_capacity(prepared_by_obj[oi].len());
+        let mut overall_h_max = f32::MIN;
+        let mut sum_uv_all = Vec2::ZERO;
+        let mut cnt_uv_all = 0usize;
+
+        for (layer_ord, chains) in prepared_by_obj[oi].iter().enumerate() {
+            let mut h_min = f32::MAX;
+            let mut h_max = f32::MIN;
+            let mut sum_uv = Vec2::ZERO;
+            let mut cnt_uv = 0usize;
+            let mut est_time_s = 0.0f32;
+            let mut max_tilt_deg = 0.0f32;
+            let mut tool_ids: Vec<u32> = Vec::new();
+            let is_first = layer_ord == 0;
+
+            for ch in chains {
+                let tm = lookup_tool_for_slot(ch.filament_slot, ch.base_kind);
+                if !tool_ids.contains(&tm.id) {
+                    tool_ids.push(tm.id);
+                }
+                let spd = if is_first {
+                    gcfg.first_layer_speed_mms
+                } else {
+                    match ch.base_kind {
+                        PlannedMoveKind::OuterWall | PlannedMoveKind::ScarfSeam => {
+                            gcfg.outer_wall_speed_mms
+                        }
+                        PlannedMoveKind::InnerWall => gcfg.inner_wall_speed_mms,
+                        PlannedMoveKind::SolidInfill => gcfg.solid_infill_speed_mms,
+                        PlannedMoveKind::GapFill => gcfg.gap_fill_speed_mms,
+                        PlannedMoveKind::SparseInfill => gcfg.sparse_infill_speed_mms,
+                        PlannedMoveKind::Bridge => gcfg.bridge_speed_mms,
+                        PlannedMoveKind::WaveOverhang => gcfg.wave_overhang_speed_mms,
+                        PlannedMoveKind::Support => gcfg.support_speed_mms,
+                        PlannedMoveKind::SupportInterface => gcfg.support_interface_speed_mms,
+                        _ => gcfg.outer_wall_speed_mms,
+                    }
+                }
+                .max(5.0);
+
+                for (pi, v) in ch.pts.iter().enumerate() {
+                    let (u, vv, h) = bed_basis.project_uvh(v.pos_bed);
+                    let uv = Vec2::new(u, vv);
+                    all_uv_pts.push(uv);
+                    sum_uv += uv;
+                    cnt_uv += 1;
+                    sum_uv_all += uv;
+                    cnt_uv_all += 1;
+                    h_min = h_min.min(h);
+                    h_max = h_max.max(h);
+                    overall_h_max = overall_h_max.max(h);
+                    let tilt_rad = v.nozzle_bed.dot(up_bed).clamp(-1.0, 1.0).acos();
+                    max_tilt_deg = max_tilt_deg.max(tilt_rad.to_degrees());
+                    if pi > 0 {
+                        est_time_s += (v.pos_bed - ch.pts[pi - 1].pos_bed).length() / spd;
+                    }
+                }
+            }
+
+            if !h_min.is_finite() {
+                let fallback_h = obj
+                    .raw_toolpaths
+                    .layers
+                    .get(layer_ord)
+                    .map(|l| l.isovalue)
+                    .unwrap_or(0.2);
+                h_min = fallback_h;
+                h_max = fallback_h;
+            }
+            let centroid_uv = if cnt_uv > 0 {
+                sum_uv / (cnt_uv as f32)
+            } else {
+                Vec2::new(orig_u, orig_v)
+            };
+            layer_metas.push(LayerScheduleMeta {
+                h_min_mm: h_min,
+                h_max_mm: h_max,
+                centroid_uv,
+                est_time_s,
+                max_tilt_deg,
+                tool_ids,
+            });
         }
 
-        // Schedule Sparse Infill tool assignment, Purge-into-Infill splitting, and Non-Planar Minimal Purge Tower
+        let hull_uv = convex_hull_uv(&all_uv_pts);
+        let overall_centroid_uv = if cnt_uv_all > 0 {
+            sum_uv_all / (cnt_uv_all as f32)
+        } else {
+            Vec2::new(orig_u, orig_v)
+        };
+        if !overall_h_max.is_finite() {
+            overall_h_max = 0.0;
+        }
+        schedule_metas.push(ObjectScheduleMeta {
+            layers: layer_metas,
+            hull_uv,
+            overall_h_max_mm: overall_h_max,
+            overall_centroid_uv,
+        });
+    }
+
+    let scheduled_steps = schedule_plate_layers(
+        &schedule_metas,
+        config,
+        &gcfg,
+        tool_id,
+        Vec2::new(orig_u, orig_v),
+    );
+    let num_scheduled_steps = scheduled_steps.len().max(1);
+
+    if let Some(cb) = progress_cb {
+        cb(
+            0.22,
+            &format!(
+                "Scheduling & planning {total_raw_layers} layers across {} object(s)...",
+                objects.len()
+            ),
+        );
+    }
+
+    for (step_idx, step) in scheduled_steps.iter().enumerate() {
+        let obj = &objects[step.obj_idx];
+        let raw_layer = &obj.raw_toolpaths.layers[step.layer_ord];
+        let is_first_layer = step.layer_ord == 0;
+        let to_local_pos = |p_bed: Vec3| -> Vec3 { map_local_pos(step.obj_idx, p_bed) };
+        let to_local_dir = |d_bed: Vec3| -> Vec3 { map_local_dir(step.obj_idx, d_bed) };
+        if let Some(cb) = progress_cb {
+            if step_idx % 4 == 0 || step_idx + 1 == num_scheduled_steps {
+                let frac = 0.22 + 0.42 * ((step_idx + 1) as f32 / (num_scheduled_steps as f32));
+                cb(
+                    frac,
+                    &format!(
+                        "Planning G-code & purges (Step {}/{})...",
+                        step_idx + 1,
+                        num_scheduled_steps
+                    ),
+                );
+            }
+        }
+        let mut ordered_chains = if step.layer_ord < prepared_by_obj[step.obj_idx].len() {
+            std::mem::take(&mut prepared_by_obj[step.obj_idx][step.layer_ord])
+        } else {
+            Vec::new()
+        };
+
+        // Schedule Sparse Infill tool assignment, Purge-into-Infill splitting, and shared Non-Planar Minimal Purge Tower
         ordered_chains = schedule_layer_infill_and_purge_chains(
             ordered_chains,
             is_first_layer,
@@ -5898,6 +6796,7 @@ pub fn plan_and_emit_gcode_for_object_with_progress(
             layer_index: raw_layer.layer_index,
             branch_id: raw_layer.branch_id,
             isovalue: raw_layer.isovalue,
+            object_id: obj.object_id,
             segments: layer_segments,
         });
     }
@@ -5908,30 +6807,36 @@ pub fn plan_and_emit_gcode_for_object_with_progress(
         cb(0.66, "Solving kinematics & velocity lookahead...");
     }
     let num_planned_layers = planned_layers.len();
-    if let Some(ref fp) = footprint_profile {
-        if num_threads <= 1 || num_planned_layers < 8 {
-            for (layer_ord, layer) in planned_layers.iter_mut().enumerate() {
-                apply_lever_arm_and_curl_slowdown(&mut layer.segments, layer_ord, fp, &gcfg);
+    if num_threads <= 1 || num_planned_layers < 8 {
+        for (step_idx, layer) in planned_layers.iter_mut().enumerate() {
+            let step = scheduled_steps[step_idx];
+            if let Some(ref fp) = obj_footprints[step.obj_idx] {
+                apply_lever_arm_and_curl_slowdown(&mut layer.segments, step.layer_ord, fp, &gcfg);
             }
-        } else {
-            let chunk_size = num_planned_layers.div_ceil(num_threads);
-            std::thread::scope(|s| {
-                for (chunk_idx, chunk) in planned_layers.chunks_mut(chunk_size).enumerate() {
-                    let base_ord = chunk_idx * chunk_size;
-                    let gcfg_ref = &gcfg;
-                    s.spawn(move || {
-                        for (rel, layer) in chunk.iter_mut().enumerate() {
+        }
+    } else {
+        let chunk_size = num_planned_layers.div_ceil(num_threads);
+        std::thread::scope(|s| {
+            for (chunk_idx, chunk) in planned_layers.chunks_mut(chunk_size).enumerate() {
+                let base_idx = chunk_idx * chunk_size;
+                let gcfg_ref = &gcfg;
+                let steps_ref = &scheduled_steps;
+                let fps_ref = &obj_footprints;
+                s.spawn(move || {
+                    for (rel, layer) in chunk.iter_mut().enumerate() {
+                        let step = steps_ref[base_idx + rel];
+                        if let Some(ref fp) = fps_ref[step.obj_idx] {
                             apply_lever_arm_and_curl_slowdown(
                                 &mut layer.segments,
-                                base_ord + rel,
+                                step.layer_ord,
                                 fp,
                                 gcfg_ref,
                             );
                         }
-                    });
-                }
-            });
-        }
+                    }
+                });
+            }
+        });
     }
 
     for layer in &mut planned_layers {
@@ -5963,7 +6868,9 @@ pub fn plan_and_emit_gcode_for_object_with_progress(
     }
 
     // 5. End-of-Print Reverse-Wipe & Outward Clearance Lift (Section 2.5)
+    let last_step_obj_idx = scheduled_steps.last().map(|s| s.obj_idx).unwrap_or(0);
     if let Some(last_layer) = planned_layers.last_mut() {
+        let to_local_pos = |p_bed: Vec3| -> Vec3 { map_local_pos(last_step_obj_idx, p_bed) };
         if let Some(last_ext) = last_layer
             .segments
             .iter()
@@ -6162,13 +7069,58 @@ pub fn plan_and_emit_gcode_for_object_with_progress(
     let mut retract_count = 0usize;
     let mut toolchange_count = 0usize;
 
-    let exclude_object_name = sanitize_exclude_object_name(object_name, object_id);
-    let exclude_object_center_bed = [
-        0.5 * (bbox_min.x + bbox_max.x),
-        0.5 * (bbox_min.y + bbox_max.y),
-    ];
-    let exclude_object_polygon_bed =
-        compute_exclude_object_polygon_2d(&planned_layers, bbox_min, bbox_max);
+    // Build unique sanitized exclude-object identifiers, centers, and 2D hull polygons for every object
+    let mut obj_exclude_names: Vec<String> = Vec::with_capacity(objects.len());
+    for obj in objects {
+        let mut ename = sanitize_exclude_object_name(obj.name, obj.object_id);
+        if obj_exclude_names.contains(&ename) {
+            ename = format!("{ename}_{}", obj.object_id);
+        }
+        obj_exclude_names.push(ename);
+    }
+    let mut obj_exclude_centers_bed: Vec<[f32; 2]> = Vec::with_capacity(objects.len());
+    let mut obj_exclude_polygons_bed: Vec<Vec<[f32; 2]>> = Vec::with_capacity(objects.len());
+    for oi in 0..objects.len() {
+        let mut obj_bmin = Vec3::splat(f32::MAX);
+        let mut obj_bmax = Vec3::splat(f32::MIN);
+        let mut obj_layer_refs: Vec<PlannedLayerGcode> = Vec::new();
+        for (step_idx, l) in planned_layers.iter().enumerate() {
+            if scheduled_steps[step_idx].obj_idx == oi {
+                for s in &l.segments {
+                    if s.kind.is_extruding()
+                        && s.kind != PlannedMoveKind::PurgeTower
+                        && s.delta_e_mm > 1.0e-6
+                    {
+                        obj_bmin = obj_bmin.min(s.p0_bed).min(s.p1_bed);
+                        obj_bmax = obj_bmax.max(s.p0_bed).max(s.p1_bed);
+                    }
+                }
+                obj_layer_refs.push(l.clone());
+            }
+        }
+        if !obj_bmin.is_finite() || obj_bmin.x > obj_bmax.x {
+            obj_bmin = bbox_min;
+            obj_bmax = bbox_max;
+        }
+        obj_exclude_centers_bed.push([
+            0.5 * (obj_bmin.x + obj_bmax.x),
+            0.5 * (obj_bmin.y + obj_bmax.y),
+        ]);
+        obj_exclude_polygons_bed.push(compute_exclude_object_polygon_2d(
+            &obj_layer_refs,
+            obj_bmin,
+            obj_bmax,
+        ));
+    }
+    let exclude_object_name = obj_exclude_names.first().cloned().unwrap_or_default();
+    let exclude_object_center_bed = obj_exclude_centers_bed
+        .first()
+        .copied()
+        .unwrap_or([0.0, 0.0]);
+    let exclude_object_polygon_bed = obj_exclude_polygons_bed
+        .first()
+        .cloned()
+        .unwrap_or_default();
 
     let total_seg_count: usize = planned_layers.iter().map(|l| l.segments.len()).sum();
     let mut gcode = String::with_capacity((total_seg_count * 44).max(64 * 1024));
@@ -6190,18 +7142,28 @@ pub fn plan_and_emit_gcode_for_object_with_progress(
     if gcfg.emit_exclude_object {
         match gcfg.gcode_dialect {
             GcodeDialect::Klipper => {
-                gcode.push_str(&format_exclude_object_define(
-                    &exclude_object_name,
-                    exclude_object_center_bed,
-                    &exclude_object_polygon_bed,
-                ));
-                gcode.push('\n');
+                for oi in 0..objects.len() {
+                    gcode.push_str(&format_exclude_object_define(
+                        &obj_exclude_names[oi],
+                        obj_exclude_centers_bed[oi],
+                        &obj_exclude_polygons_bed[oi],
+                    ));
+                    gcode.push('\n');
+                }
             }
             GcodeDialect::Prusa => {
-                gcode.push_str("M486 T1 ; Prusa Buddy object cancellation count\n");
+                let _ = writeln!(
+                    gcode,
+                    "M486 T{} ; Prusa Buddy object cancellation count",
+                    objects.len()
+                );
             }
             GcodeDialect::RepRapFirmware => {
-                gcode.push_str("M486 T1 ; RepRapFirmware object cancellation count\n");
+                let _ = writeln!(
+                    gcode,
+                    "M486 T{} ; RepRapFirmware object cancellation count",
+                    objects.len()
+                );
             }
             GcodeDialect::BambuLab => {
                 gcode.push_str("M624 ; Bambu Lab object cancellation marker\n");
@@ -6287,11 +7249,19 @@ pub fn plan_and_emit_gcode_for_object_with_progress(
         planned_layers
             .iter()
             .enumerate()
-            .map(|(ord, l)| {
+            .map(|(step_idx, l)| {
                 if l.segments.is_empty() {
                     Vec::new()
                 } else {
-                    compute_layer_fan_pwm_schedule(l, ord, up_bed, &gcfg, &config.tools)
+                    let step = scheduled_steps[step_idx];
+                    compute_layer_fan_pwm_schedule(
+                        l,
+                        step.layer_ord,
+                        step.cooling_wait_s,
+                        up_bed,
+                        &gcfg,
+                        &config.tools,
+                    )
                 }
             })
             .collect()
@@ -6300,9 +7270,10 @@ pub fn plan_and_emit_gcode_for_object_with_progress(
         std::thread::scope(|s| {
             let mut handles = Vec::with_capacity(num_threads);
             for (chunk_idx, chunk) in planned_layers.chunks(chunk_size).enumerate() {
-                let base_ord = chunk_idx * chunk_size;
+                let base_idx = chunk_idx * chunk_size;
                 let gcfg_ref = &gcfg;
                 let tools_ref = &config.tools;
+                let steps_ref = &scheduled_steps;
                 handles.push(s.spawn(move || {
                     chunk
                         .iter()
@@ -6311,9 +7282,11 @@ pub fn plan_and_emit_gcode_for_object_with_progress(
                             if l.segments.is_empty() {
                                 Vec::new()
                             } else {
+                                let step = steps_ref[base_idx + rel];
                                 compute_layer_fan_pwm_schedule(
                                     l,
-                                    base_ord + rel,
+                                    step.layer_ord,
+                                    step.cooling_wait_s,
                                     up_bed,
                                     gcfg_ref,
                                     tools_ref,
@@ -6337,6 +7310,13 @@ pub fn plan_and_emit_gcode_for_object_with_progress(
         if layer.segments.is_empty() {
             continue;
         }
+        let step = scheduled_steps[layer_ord];
+        let step_exclude_name = &obj_exclude_names[step.obj_idx];
+        let cancel_obj_idx = if objects.len() == 1 {
+            objects[0].object_id.saturating_sub(1)
+        } else {
+            step.obj_idx as u64
+        };
         if let Some(cb) = progress_cb {
             if layer_ord % 8 == 0 || layer_ord + 1 == total_planned_layers {
                 let frac =
@@ -6366,32 +7346,37 @@ pub fn plan_and_emit_gcode_for_object_with_progress(
             config.slicing.layer_height.target_mm
         };
 
-        let _ = writeln!(
-            gcode,
-            "\n; --- LAYER {} (Branch {}, Iso {:.4}) ---\n;LAYER_CHANGE\n;Z:{:.4}\n;HEIGHT:{:.4}",
-            layer.layer_index, layer.branch_id, layer.isovalue, layer_max_z, layer_mean_h
-        );
+        if objects.len() > 1 {
+            let _ = writeln!(
+                gcode,
+                "\n; --- LAYER {} (Object {}, Branch {}, Iso {:.4}) ---\n;LAYER_CHANGE\n;Z:{:.4}\n;HEIGHT:{:.4}",
+                layer.layer_index, step_exclude_name, layer.branch_id, layer.isovalue, layer_max_z, layer_mean_h
+            );
+        } else {
+            let _ = writeln!(
+                gcode,
+                "\n; --- LAYER {} (Branch {}, Iso {:.4}) ---\n;LAYER_CHANGE\n;Z:{:.4}\n;HEIGHT:{:.4}",
+                layer.layer_index, layer.branch_id, layer.isovalue, layer_max_z, layer_mean_h
+            );
+        }
         if gcfg.emit_exclude_object {
             match gcfg.gcode_dialect {
                 GcodeDialect::Klipper => {
-                    let _ = writeln!(gcode, "EXCLUDE_OBJECT_START NAME={exclude_object_name}");
+                    let _ = writeln!(gcode, "EXCLUDE_OBJECT_START NAME={step_exclude_name}");
                 }
                 GcodeDialect::Prusa => {
-                    let obj_idx = object_id.saturating_sub(1);
                     let _ = writeln!(
                         gcode,
-                        "; printing object {exclude_object_name} id:{obj_idx} copy 0\nM486 S{obj_idx}"
+                        "; printing object {step_exclude_name} id:{cancel_obj_idx} copy 0\nM486 S{cancel_obj_idx}"
                     );
                 }
                 GcodeDialect::RepRapFirmware => {
-                    let obj_idx = object_id.saturating_sub(1);
-                    let _ = writeln!(gcode, "M486 S{obj_idx} A\"{exclude_object_name}\"");
+                    let _ = writeln!(gcode, "M486 S{cancel_obj_idx} A\"{step_exclude_name}\"");
                 }
                 GcodeDialect::BambuLab => {
-                    let obj_idx = object_id.saturating_sub(1);
                     let _ = writeln!(
                         gcode,
-                        "; printing object {exclude_object_name} id:{obj_idx} copy 0\nM624 S{obj_idx}"
+                        "; printing object {step_exclude_name} id:{cancel_obj_idx} copy 0\nM624 S{cancel_obj_idx}"
                     );
                 }
             }
@@ -6805,23 +7790,21 @@ pub fn plan_and_emit_gcode_for_object_with_progress(
         if gcfg.emit_exclude_object {
             match gcfg.gcode_dialect {
                 GcodeDialect::Klipper => {
-                    gcode.push_str(&format!("EXCLUDE_OBJECT_END NAME={exclude_object_name}\n"));
+                    gcode.push_str(&format!("EXCLUDE_OBJECT_END NAME={step_exclude_name}\n"));
                 }
                 GcodeDialect::Prusa => {
-                    let obj_idx = object_id.saturating_sub(1);
                     let _ = writeln!(
                         gcode,
-                        "M486 S-1\n; stop printing object {exclude_object_name} id:{obj_idx} copy 0"
+                        "M486 S-1\n; stop printing object {step_exclude_name} id:{cancel_obj_idx} copy 0"
                     );
                 }
                 GcodeDialect::RepRapFirmware => {
                     gcode.push_str("M486 S-1\n");
                 }
                 GcodeDialect::BambuLab => {
-                    let obj_idx = object_id.saturating_sub(1);
                     let _ = writeln!(
                         gcode,
-                        "M625\n; stop printing object {exclude_object_name} id:{obj_idx} copy 0"
+                        "M625\n; stop printing object {step_exclude_name} id:{cancel_obj_idx} copy 0"
                     );
                 }
             }
@@ -7044,6 +8027,73 @@ pub fn refresh_planned_gcode_nozzle_sdf(
     planned.max_sdf_mm = max_sdf;
 }
 
+/// Refreshes exact OpenVDB SDF values (`sdf_mm_0`, `sdf_mm`, `sdf_mm_1`) across all segments of
+/// a plate-level `PlannedGcodeResult` (whose `p0_local`/`p1_local` coordinates are in scene world
+/// space) by transforming each object's layers back into that object's local frame via `object_transforms`.
+pub fn refresh_planned_gcode_nozzle_sdf_for_plate(
+    planned: &mut PlannedGcodeResult,
+    object_transforms: &[(u64, Transform)],
+    sample_fn: impl Fn(u64, &[f32]) -> Vec<f32>,
+) {
+    if planned.layers.is_empty() || object_transforms.is_empty() {
+        return;
+    }
+
+    for &(oid, world_tf) in object_transforms {
+        let inv_mat = world_tf.compute_matrix().inverse();
+        let mut refs: Vec<(usize, usize)> = Vec::new();
+        for (l_idx, layer) in planned.layers.iter().enumerate() {
+            if layer.object_id == oid {
+                for s_idx in 0..layer.segments.len() {
+                    refs.push((l_idx, s_idx));
+                }
+            }
+        }
+        if refs.is_empty() {
+            continue;
+        }
+        let mut flat_xyz: Vec<f32> = Vec::with_capacity(refs.len() * 9);
+        for &(l_idx, s_idx) in &refs {
+            let seg = &planned.layers[l_idx].segments[s_idx];
+            let p0 = inv_mat.transform_point3(seg.p0_local);
+            let p1 = inv_mat.transform_point3(seg.p1_local);
+            let mid = 0.5 * (p0 + p1);
+            flat_xyz.extend_from_slice(&p0.to_array());
+            flat_xyz.extend_from_slice(&mid.to_array());
+            flat_xyz.extend_from_slice(&p1.to_array());
+        }
+        let samples = sample_fn(oid, &flat_xyz);
+        if samples.len() != refs.len() * 3 {
+            continue;
+        }
+        for (k, &(l_idx, s_idx)) in refs.iter().enumerate() {
+            let s0 = samples[k * 3];
+            let sm = samples[k * 3 + 1];
+            let s1 = samples[k * 3 + 2];
+            let seg = &mut planned.layers[l_idx].segments[s_idx];
+            seg.sdf_mm_0 = if s0.is_finite() { s0 } else { 0.0 };
+            seg.sdf_mm = if sm.is_finite() { sm } else { 0.0 };
+            seg.sdf_mm_1 = if s1.is_finite() { s1 } else { 0.0 };
+        }
+    }
+
+    let mut min_sdf = f32::INFINITY;
+    let mut max_sdf = f32::NEG_INFINITY;
+    for layer in &planned.layers {
+        for seg in &layer.segments {
+            if seg.kind.is_extruding() && seg.delta_e_mm > 1.0e-6 {
+                accumulate_segment_sdf_bounds(seg, &mut min_sdf, &mut max_sdf);
+            }
+        }
+    }
+    if !min_sdf.is_finite() || min_sdf > max_sdf {
+        min_sdf = -2.0;
+        max_sdf = 0.5;
+    }
+    planned.min_sdf_mm = min_sdf;
+    planned.max_sdf_mm = max_sdf;
+}
+
 /// Combines one or more per-object `PlannedGcodeResult`s (with their scene `Transform`s) on a build
 /// plate into a unified plate-level `PlannedGcodeResult`:
 /// - Transforms every segment's `p0_local` / `p1_local` and `nozzle_local_*` into scene world
@@ -7134,6 +8184,7 @@ pub fn combine_planned_objects_into_plate_result(
             layer_index: idx as u32,
             branch_id: 0,
             isovalue: 0.0,
+            object_id: 0,
             segments: Vec::new(),
         })
         .collect();
@@ -9443,5 +10494,470 @@ mod tests {
             "Sloped isosurface relative to nozzle (tool_iso_angle_deg=35) must apply flat-nozzle elevation along local z_nozzle: {:?}",
             delta_b
         );
+    }
+
+    fn make_box_toolpaths_for_plate_test(
+        size_xy: f32,
+        num_layers: usize,
+        layer_h: f32,
+        filament_slot: u8,
+    ) -> ObjectToolpathsResult {
+        let mut layers = Vec::with_capacity(num_layers);
+        for l_idx in 0..num_layers {
+            let z = ((l_idx + 1) as f32) * layer_h;
+            layers.push(LayerToolpaths {
+                layer_index: l_idx as u32,
+                branch_id: 0,
+                isovalue: z,
+                paths: vec![ExtrusionPath {
+                    feature_kind: 0, // OuterWall
+                    wall_index: 0,
+                    is_closed: true,
+                    filament_slot,
+                    total_length_mm: size_xy * 4.0,
+                    mean_width_mm: 0.42,
+                    points: vec![
+                        make_pt(0.0, 0.0, z, 0.42, layer_h),
+                        make_pt(size_xy, 0.0, z, 0.42, layer_h),
+                        make_pt(size_xy, size_xy, z, 0.42, layer_h),
+                        make_pt(0.0, size_xy, z, 0.42, layer_h),
+                        make_pt(0.0, 0.0, z, 0.42, layer_h),
+                    ],
+                }],
+            });
+        }
+        ObjectToolpathsResult {
+            valid: true,
+            total_path_count: num_layers as u32,
+            outer_wall_count: num_layers as u32,
+            inner_wall_count: 0,
+            solid_infill_count: 0,
+            sparse_infill_count: 0,
+            bridge_count: 0,
+            wave_overhang_count: 0,
+            support_count: 0,
+            support_interface_count: 0,
+            layers,
+        }
+    }
+
+    fn count_object_switches(layers: &[PlannedLayerGcode]) -> usize {
+        let mut switches = 0usize;
+        let mut prev_oid: Option<u64> = None;
+        for l in layers {
+            if let Some(p) = prev_oid {
+                if p != l.object_id {
+                    switches += 1;
+                }
+            }
+            prev_oid = Some(l.object_id);
+        }
+        switches
+    }
+
+    #[test]
+    fn test_plate_adaptive_chunked_leapfrog_reduces_hops_and_respects_clearance() {
+        let mut cfg = SlicerConfig::default();
+        cfg.gcode.emit_thumbnails = false;
+        cfg.gcode.interleave_cooling_hop = false;
+        cfg.gcode.enable_auto_brim = false;
+        cfg.gcode.gantry_clearance_z_mm = 35.0;
+
+        // Two 20x20mm boxes, 50 layers (10.0 mm tall). Gap between [-22..-2] and [6..26] is 8.0 mm.
+        // Inside default shroud envelope, `safe_lead` (~4.46 mm) is strictly between 0 and 10.0 mm.
+        let raw_a = make_box_toolpaths_for_plate_test(20.0, 50, 0.20, 0);
+        let raw_b = make_box_toolpaths_for_plate_test(20.0, 50, 0.20, 0);
+        let tf_a = Transform::from_xyz(-22.0, -10.0, 0.0);
+        let tf_b = Transform::from_xyz(6.0, -10.0, 0.0);
+        let inputs = [
+            PlateObjectInput {
+                name: "Part_A",
+                object_id: 1,
+                raw_toolpaths: &raw_a,
+                world_tf: tf_a,
+            },
+            PlateObjectInput {
+                name: "Part_B",
+                object_id: 2,
+                raw_toolpaths: &raw_b,
+                world_tf: tf_b,
+            },
+        ];
+
+        cfg.gcode.print_sequence_mode = PrintSequenceMode::ByLayer;
+        let by_layer = plan_and_emit_gcode_for_plate(&inputs, &cfg);
+        let by_layer_switches = count_object_switches(&by_layer.layers);
+
+        cfg.gcode.print_sequence_mode = PrintSequenceMode::AdaptiveChunked;
+        let chunked = plan_and_emit_gcode_for_plate(&inputs, &cfg);
+        let chunked_switches = count_object_switches(&chunked.layers);
+
+        assert_eq!(chunked.layers.len(), 100);
+        assert!(
+            chunked_switches > 1 && chunked_switches < by_layer_switches,
+            "AdaptiveChunked ({chunked_switches} switches) must leapfrog in multi-layer chunks, fewer than ByLayer ({by_layer_switches}) but more than Sequential (1)"
+        );
+
+        // Verify height lead invariant at every emitted step
+        let safe_lead = compute_safe_height_lead_mm(
+            8.0,
+            0.0,
+            &cfg.tools,
+            cfg.active_tool_index,
+            cfg.gcode.gantry_clearance_z_mm,
+            1.5,
+        );
+        let mut h_a = 0.0f32;
+        let mut h_b = 0.0f32;
+        for l in &chunked.layers {
+            if l.object_id == 1 {
+                h_a = h_a.max(l.isovalue);
+            } else {
+                h_b = h_b.max(l.isovalue);
+            }
+            assert!(
+                (h_a - h_b).abs() <= safe_lead + 0.25,
+                "Height lead |{h_a:.2} - {h_b:.2}| exceeded safe_lead {safe_lead:.2} + one layer"
+            );
+        }
+
+        // Large gap + unlimited gantry clearance -> degenerates to 1 switch (sequential)
+        let tf_far = Transform::from_xyz(80.0, -10.0, 0.0);
+        let far_inputs = [
+            PlateObjectInput {
+                name: "Part_A",
+                object_id: 1,
+                raw_toolpaths: &raw_a,
+                world_tf: tf_a,
+            },
+            PlateObjectInput {
+                name: "Part_Far",
+                object_id: 2,
+                raw_toolpaths: &raw_b,
+                world_tf: tf_far,
+            },
+        ];
+        cfg.gcode.gantry_clearance_z_mm = 0.0;
+        let far_unbounded = plan_and_emit_gcode_for_plate(&far_inputs, &cfg);
+        assert_eq!(
+            count_object_switches(&far_unbounded.layers),
+            1,
+            "Wide separation with unlimited gantry clearance should finish Part_A before hopping once to Part_Far"
+        );
+
+        // Same large gap with tight 2.0 mm gantry clearance -> must interleave chunks
+        cfg.gcode.gantry_clearance_z_mm = 2.0;
+        let far_gantry_capped = plan_and_emit_gcode_for_plate(&far_inputs, &cfg);
+        assert!(
+            count_object_switches(&far_gantry_capped.layers) > 2,
+            "Gantry clearance cap (2.0 mm) must trigger chunked switches on 8.0 mm tall parts"
+        );
+    }
+
+    #[test]
+    fn test_plate_adaptive_chunked_tilted_nozzle_and_tilted_gravity_respect_kinematics() {
+        let mut cfg = SlicerConfig::default();
+        cfg.gcode.emit_thumbnails = false;
+        cfg.gcode.enable_auto_brim = false;
+
+        // AGENTS.md Rule 1: Tilted nozzle leans toward neighboring obstacles, reducing safe height lead
+        let lead_vertical = compute_safe_height_lead_mm(20.0, 0.0, &cfg.tools, 0, 50.0, 1.5);
+        let lead_tilted_30 = compute_safe_height_lead_mm(20.0, 30.0, &cfg.tools, 0, 50.0, 1.5);
+        assert!(
+            lead_tilted_30 < lead_vertical,
+            "Tilted nozzle frame (30 deg: {lead_tilted_30:.2} mm) must have strictly smaller safe lead than vertical ({lead_vertical:.2} mm)"
+        );
+
+        // AGENTS.md Rule 2: Tilted bed gravity (+25 deg around X axis) must schedule along up_bed = -gravity_bed
+        let tilt_rad = 25.0f32.to_radians();
+        let g_tilted = Vec3::new(0.0, tilt_rad.sin(), -tilt_rad.cos()).normalize();
+        cfg.machine.gravity_direction_bed = g_tilted.to_array();
+        cfg.machine.nozzle_axis_bed = (-g_tilted).to_array();
+
+        let raw_a = make_box_toolpaths_for_plate_test(12.0, 6, 0.20, 0);
+        let raw_b = make_box_toolpaths_for_plate_test(12.0, 6, 0.20, 0);
+        let inputs = [
+            PlateObjectInput {
+                name: "TiltObjA",
+                object_id: 1,
+                raw_toolpaths: &raw_a,
+                world_tf: Transform::from_xyz(-30.0, 0.0, 0.0),
+            },
+            PlateObjectInput {
+                name: "TiltObjB",
+                object_id: 2,
+                raw_toolpaths: &raw_b,
+                world_tf: Transform::from_xyz(30.0, 0.0, 0.0),
+            },
+        ];
+        let res = plan_and_emit_gcode_for_plate(&inputs, &cfg);
+        assert_eq!(res.layers.len(), 12);
+        assert!(res.gcode_text.contains("EXCLUDE_OBJECT_DEFINE NAME=TiltObjA"));
+        assert!(res.gcode_text.contains("EXCLUDE_OBJECT_DEFINE NAME=TiltObjB"));
+        assert!(res.gcode_text.contains("EXCLUDE_OBJECT_START NAME=TiltObjA"));
+        assert!(res.gcode_text.contains("EXCLUDE_OBJECT_START NAME=TiltObjB"));
+        assert!(res.total_time_s.is_finite() && res.total_filament_mm > 0.0);
+    }
+
+    #[test]
+    fn test_plate_adaptive_chunked_cooling_hop_on_small_layers() {
+        let mut cfg = SlicerConfig::default();
+        cfg.gcode.emit_thumbnails = false;
+        cfg.gcode.enable_auto_brim = false;
+        cfg.gcode.print_sequence_mode = PrintSequenceMode::AdaptiveChunked;
+        cfg.gcode.gantry_clearance_z_mm = 0.0;
+        cfg.gcode.target_layer_cooling_time_s = 10.0;
+
+        // Tiny 2x2 mm columns (~8 mm perimeter -> < 0.2s per layer << 10s target) far apart
+        let raw_a = make_box_toolpaths_for_plate_test(2.0, 10, 0.20, 0);
+        let raw_b = make_box_toolpaths_for_plate_test(2.0, 10, 0.20, 0);
+        let inputs = [
+            PlateObjectInput {
+                name: "Pin_A",
+                object_id: 1,
+                raw_toolpaths: &raw_a,
+                world_tf: Transform::from_xyz(-50.0, 0.0, 0.0),
+            },
+            PlateObjectInput {
+                name: "Pin_B",
+                object_id: 2,
+                raw_toolpaths: &raw_b,
+                world_tf: Transform::from_xyz(50.0, 0.0, 0.0),
+            },
+        ];
+
+        cfg.gcode.interleave_cooling_hop = false;
+        let no_hop = plan_and_emit_gcode_for_plate(&inputs, &cfg);
+        assert_eq!(count_object_switches(&no_hop.layers), 1);
+
+        cfg.gcode.interleave_cooling_hop = true;
+        let with_hop = plan_and_emit_gcode_for_plate(&inputs, &cfg);
+        let switches = count_object_switches(&with_hop.layers);
+        assert!(
+            switches >= 6,
+            "Cooling hop on sub-10s layers should interleave early instead of heat-soaking (got {switches} switches)"
+        );
+    }
+
+    #[test]
+    fn test_plate_by_layer_elevation_sync_serpentine_and_shared_purge_tower() {
+        let mut cfg = SlicerConfig::default();
+        cfg.gcode.emit_thumbnails = false;
+        cfg.gcode.enable_auto_brim = false;
+        cfg.gcode.print_sequence_mode = PrintSequenceMode::ByLayer;
+        cfg.gcode.purge_mode = PurgeMode::PurgeTowerOnly;
+        cfg.gcode.min_purge_volume_mm3 = 20.0;
+        if cfg.tools.len() < 2 {
+            let mut t1 = cfg.tools[0].clone();
+            t1.id = 1;
+            t1.name = "T1".to_string();
+            cfg.tools.push(t1);
+        }
+
+        // Object A (left, 0.15 mm layers x 6 = 0.90 mm, T0)
+        // Object B (mid, 0.30 mm layers x 3 = 0.90 mm, T1)
+        // Object C (right, 0.30 mm layers x 3 = 0.90 mm, T0)
+        let slot_t0 = crate::color_optics::encode_direct_tool_slot(0);
+        let slot_t1 = crate::color_optics::encode_direct_tool_slot(1);
+        let raw_a = make_box_toolpaths_for_plate_test(10.0, 6, 0.15, slot_t0);
+        let raw_b = make_box_toolpaths_for_plate_test(10.0, 3, 0.30, slot_t1);
+        let raw_c = make_box_toolpaths_for_plate_test(10.0, 3, 0.30, slot_t0);
+        let inputs = [
+            PlateObjectInput {
+                name: "Sync_Left",
+                object_id: 1,
+                raw_toolpaths: &raw_a,
+                world_tf: Transform::from_xyz(-50.0, 0.0, 0.0),
+            },
+            PlateObjectInput {
+                name: "Sync_Mid",
+                object_id: 2,
+                raw_toolpaths: &raw_b,
+                world_tf: Transform::from_xyz(0.0, 0.0, 0.0),
+            },
+            PlateObjectInput {
+                name: "Sync_Right",
+                object_id: 3,
+                raw_toolpaths: &raw_c,
+                world_tf: Transform::from_xyz(50.0, 0.0, 0.0),
+            },
+        ];
+
+        let res = plan_and_emit_gcode_for_plate(&inputs, &cfg);
+        assert_eq!(res.layers.len(), 12);
+
+        // Verify elevation synchronization: Sync_Left's 0.15 mm and 0.30 mm finish before Sync_Mid's 0.60 mm
+        let mut seen_a_015 = false;
+        let mut seen_a_045_before_b_030 = false;
+        for l in &res.layers {
+            if l.object_id == 1 && (l.isovalue - 0.15).abs() < 0.02 {
+                seen_a_015 = true;
+            }
+            if l.object_id == 1 && (l.isovalue - 0.45).abs() < 0.02 {
+                let already_saw_b_030 = res
+                    .layers
+                    .iter()
+                    .take_while(|x| !std::ptr::eq(*x, l))
+                    .any(|x| x.object_id == 2 && (x.isovalue - 0.30).abs() < 0.02);
+                if !already_saw_b_030 {
+                    seen_a_045_before_b_030 = true;
+                }
+            }
+        }
+        assert!(seen_a_015);
+        assert!(
+            !seen_a_045_before_b_030,
+            "ByLayer must synchronize by elevation so Sync_Mid@0.30mm runs before Sync_Left@0.45mm"
+        );
+
+        // Verify shared single purge tower exists outside all objects in one unified XY footprint
+        let mut purge_min = Vec2::splat(f32::MAX);
+        let mut purge_max = Vec2::splat(f32::MIN);
+        let mut purge_cnt = 0usize;
+        for l in &res.layers {
+            for s in &l.segments {
+                if s.kind == PlannedMoveKind::PurgeTower {
+                    purge_min = purge_min.min(s.p0_local.xy()).min(s.p1_local.xy());
+                    purge_max = purge_max.max(s.p0_local.xy()).max(s.p1_local.xy());
+                    purge_cnt += 1;
+                }
+            }
+        }
+        assert!(purge_cnt > 0, "Expected shared PurgeTower segments in multi-tool ByLayer print");
+        assert!(
+            (purge_max.x - purge_min.x) < 40.0 && (purge_max.y - purge_min.y) < 35.0,
+            "Expected ONE compact shared purge tower, got bounds {:?}..{:?}",
+            purge_min,
+            purge_max
+        );
+        assert!(res.gcode_text.contains("EXCLUDE_OBJECT_DEFINE NAME=Sync_Left"));
+        assert!(res.gcode_text.contains("EXCLUDE_OBJECT_DEFINE NAME=Sync_Mid"));
+        assert!(res.gcode_text.contains("EXCLUDE_OBJECT_DEFINE NAME=Sync_Right"));
+    }
+
+    #[test]
+    fn test_plate_sequential_orders_low_to_high_and_zhops_over_obstacles() {
+        let mut cfg = SlicerConfig::default();
+        cfg.gcode.emit_thumbnails = false;
+        cfg.gcode.enable_auto_brim = false;
+        cfg.gcode.print_sequence_mode = PrintSequenceMode::Sequential;
+        cfg.gcode.emit_exclude_object = true;
+
+        // Pass Tall FIRST, Short SECOND to confirm low-to-high ordering
+        let raw_tall = make_box_toolpaths_for_plate_test(12.0, 20, 0.20, 0);
+        let raw_short = make_box_toolpaths_for_plate_test(12.0, 5, 0.20, 0);
+        let inputs = [
+            PlateObjectInput {
+                name: "Tall_Tower",
+                object_id: 10,
+                raw_toolpaths: &raw_tall,
+                world_tf: Transform::from_xyz(-40.0, 0.0, 0.0),
+            },
+            PlateObjectInput {
+                name: "Short_Block",
+                object_id: 11,
+                raw_toolpaths: &raw_short,
+                world_tf: Transform::from_xyz(40.0, 0.0, 0.0),
+            },
+        ];
+
+        let klipper_res = plan_and_emit_gcode_for_plate(&inputs, &cfg);
+        assert_eq!(klipper_res.layers.len(), 25);
+        assert_eq!(count_object_switches(&klipper_res.layers), 1);
+        assert!(
+            klipper_res.layers[0..5].iter().all(|l| l.object_id == 11),
+            "Sequential mode must print Short_Block (5 layers) first before Tall_Tower"
+        );
+        assert!(klipper_res.layers[5..25].iter().all(|l| l.object_id == 10));
+        // Inter-object hop from Short_Block@1.0mm to Tall_Tower@0.2mm crosses Short_Block and Z-hops above >=1.3mm
+        let transition_zhop_max_z = klipper_res.layers[5]
+            .segments
+            .iter()
+            .filter(|s| s.kind == PlannedMoveKind::ZHop || s.kind == PlannedMoveKind::Travel)
+            .map(|s| s.p0_local.z.max(s.p1_local.z))
+            .fold(0.0f32, f32::max);
+        assert!(
+            transition_zhop_max_z >= 1.25,
+            "Sequential transition Z-hop must clear Short_Block (1.0 mm + hop), got {transition_zhop_max_z:.2} mm"
+        );
+
+        // Verify Prusa M486 object markers on multi-object plate
+        cfg.gcode.gcode_dialect = GcodeDialect::Prusa;
+        let prusa_res = plan_and_emit_gcode_for_plate(&inputs, &cfg);
+        assert!(prusa_res.gcode_text.contains("M486 T2 ; Prusa Buddy object cancellation count"));
+        assert!(prusa_res.gcode_text.contains("M486 S0"));
+        assert!(prusa_res.gcode_text.contains("M486 S1"));
+        assert!(prusa_res.gcode_text.contains("M486 S-1"));
+    }
+
+    #[test]
+    fn test_refresh_planned_gcode_nozzle_sdf_for_plate() {
+        let mut cfg = SlicerConfig::default();
+        cfg.gcode.emit_thumbnails = false;
+        cfg.gcode.enable_auto_brim = false;
+
+        let raw_a = make_box_toolpaths_for_plate_test(10.0, 2, 0.20, 0);
+        let raw_b = make_box_toolpaths_for_plate_test(10.0, 2, 0.20, 0);
+        let tf_a = Transform::from_xyz(-30.0, 0.0, 0.0);
+        let tf_b = Transform::from_xyz(30.0, 0.0, 0.0);
+        let inputs = [
+            PlateObjectInput {
+                name: "ObjA",
+                object_id: 1,
+                raw_toolpaths: &raw_a,
+                world_tf: tf_a,
+            },
+            PlateObjectInput {
+                name: "ObjB",
+                object_id: 2,
+                raw_toolpaths: &raw_b,
+                world_tf: tf_b,
+            },
+        ];
+
+        let mut planned = plan_and_emit_gcode_for_plate(&inputs, &cfg);
+        refresh_planned_gcode_nozzle_sdf_for_plate(&mut planned, &[(1, tf_a), (2, tf_b)], |oid, flat_xyz| {
+            let mut out = Vec::with_capacity(flat_xyz.len() / 3);
+            for pt in flat_xyz.chunks_exact(3) {
+                // End points of every move on object `oid` (including arriving travels' targets) finish in local bounds
+                let _ = pt;
+                out.push(-(oid as f32));
+            }
+            out
+        });
+
+        let inv_a = tf_a.compute_matrix().inverse();
+        let inv_b = tf_b.compute_matrix().inverse();
+        for l in &planned.layers {
+            let inv_m = if l.object_id == 1 { inv_a } else { inv_b };
+            for s in &l.segments {
+                if s.kind.is_extruding() && s.delta_e_mm > 1.0e-6 {
+                    let lp0 = inv_m.transform_point3(s.p0_local);
+                    let lp1 = inv_m.transform_point3(s.p1_local);
+                    assert!(
+                        lp0.x > -2.0 && lp0.x < 12.0 && lp1.x > -2.0 && lp1.x < 12.0,
+                        "Expected world->local coords inside [-2..12] for oid={}, got {:?} -> {:?}",
+                        l.object_id,
+                        lp0,
+                        lp1
+                    );
+                }
+            }
+        }
+
+        let a_ok = planned
+            .layers
+            .iter()
+            .filter(|l| l.object_id == 1)
+            .flat_map(|l| l.segments.iter())
+            .all(|s| (s.sdf_mm + 1.0).abs() < 1.0e-5);
+        let b_ok = planned
+            .layers
+            .iter()
+            .filter(|l| l.object_id == 2)
+            .flat_map(|l| l.segments.iter())
+            .all(|s| (s.sdf_mm + 2.0).abs() < 1.0e-5);
+        assert!(a_ok, "ObjA segments should receive oid=1 SDF values");
+        assert!(b_ok, "ObjB segments should receive oid=2 SDF values");
     }
 }

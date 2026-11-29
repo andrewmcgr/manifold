@@ -11,8 +11,8 @@ use wgpu::util::DeviceExt;
 use crate::arrange::{auto_arrange_spiral, ArrangeItem};
 use crate::bridge::ffi::{self, RenderVertex};
 use crate::config::{
-    BedShape, ClearanceProfileMode, ObjectFilamentMode, PointNormalHint, SlicerConfig,
-    SurfaceFaceHint, SurfaceHintMode,
+    BedShape, ClearanceProfileMode, ObjectFilamentMode, PointNormalHint, PrintSequenceMode,
+    SlicerConfig, SurfaceFaceHint, SurfaceHintMode,
 };
 use crate::field_vis::SliceAxis;
 use crate::hull::{
@@ -1412,6 +1412,22 @@ pub fn run_auto_arrange_on_plate(
             plate.active_plate_name(),
             out_of_bounds_count
         );
+    }
+    if placements.len() > 1 && config.gcode.print_sequence_mode == PrintSequenceMode::Sequential {
+        if let Some(tool) = config.active_tool() {
+            let min_height_z = items
+                .iter()
+                .map(|it| it.height_z)
+                .fold(f32::MAX, f32::min);
+            let allowed_z =
+                tool.max_allowed_obstacle_z_at_radius(config.arrangement.part_clearance_mm);
+            if allowed_z < min_height_z {
+                plate.status_message.push_str(&format!(
+                    " Note: {:.1} mm clearance only clears {:.1} mm shroud height for Sequential mode; use Adaptive Chunked / By-Layer or increase Part Clearance.",
+                    config.arrangement.part_clearance_mm, allowed_z
+                ));
+            }
+        }
     }
 }
 

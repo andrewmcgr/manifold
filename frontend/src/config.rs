@@ -2096,6 +2096,42 @@ impl WallPrintOrder {
     }
 }
 
+/// Multi-object plate printing sequence strategy.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum PrintSequenceMode {
+    /// Clearance-bounded leapfrog interleaving (default): prints each object continuously
+    /// until reaching the toolhead/gantry safe height lead ahead of the lowest unfinished
+    /// neighbor (or an optional cooling hop), then hops once and leapfrogs past it.
+    #[default]
+    AdaptiveChunked,
+    /// Elevation-synchronized layer interleaving along `up_bed = -gravity_bed`, visiting
+    /// objects in serpentine nearest-neighbor order with tool-continuity preference.
+    ByLayer,
+    /// Prints each object completely from base to top (ordered low-to-high) with
+    /// obstacle-aware inter-object Z-hops.
+    Sequential,
+}
+
+impl PrintSequenceMode {
+    pub const ALL: [Self; 3] = [Self::AdaptiveChunked, Self::ByLayer, Self::Sequential];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::AdaptiveChunked => "Adaptive Chunked (Clearance-Bounded Leapfrog)",
+            Self::ByLayer => "By Layer (Elevation-Synchronized Interleaved)",
+            Self::Sequential => "By Object (Sequential Low-to-High)",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::AdaptiveChunked => "Adaptive Chunked",
+            Self::ByLayer => "By Layer",
+            Self::Sequential => "By Object (Sequential)",
+        }
+    }
+}
+
 /// Configuration for toolpath-to-Gcode kinematic planning, flow/rheology compensation,
 /// dynamic Pressure Advance, retractions, and start/end G-code templates.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -2117,6 +2153,17 @@ pub struct GcodeProcessConfig {
     pub first_layer_flow_multiplier: f32,
     /// Wall printing order (`InnerOuterInner` or `OutsideIn`).
     pub wall_print_order: WallPrintOrder,
+    /// Multi-object build-plate print sequence mode (`AdaptiveChunked`, `ByLayer`, or `Sequential`).
+    pub print_sequence_mode: PrintSequenceMode,
+    /// Maximum vertical height lead (mm) before an X-gantry crossbar collides with an unfinished
+    /// taller/lower neighbor (`0.0` = unlimited, e.g. for a 6-axis robot arm without a crossbar).
+    pub gantry_clearance_z_mm: f32,
+    /// In `AdaptiveChunked` mode, hop early to another eligible object when a non-first layer's
+    /// estimated print duration is shorter than `target_layer_cooling_time_s`.
+    pub interleave_cooling_hop: bool,
+    /// Optional cap (mm) on a single continuous chunk height in `AdaptiveChunked` mode
+    /// (`0.0` = automatic clearance-limited chunk height).
+    pub max_chunk_height_mm: f32,
     /// When `false` (default for rectangular beds), G-code XY coordinates place `(0, 0)` at the
     /// front-left corner of the bed (`[0..width_x, 0..depth_y]`). When `true`, `(0, 0)` is at bed center.
     pub gcode_origin_at_bed_center: bool,
@@ -2259,6 +2306,10 @@ impl Default for GcodeProcessConfig {
             extrusion_multiplier: 1.0,
             first_layer_flow_multiplier: 1.02,
             wall_print_order: WallPrintOrder::InnerOuterInner,
+            print_sequence_mode: PrintSequenceMode::AdaptiveChunked,
+            gantry_clearance_z_mm: 35.0,
+            interleave_cooling_hop: true,
+            max_chunk_height_mm: 0.0,
             gcode_origin_at_bed_center: false,
             emit_exclude_object: true,
             emit_thumbnails: true,
@@ -2377,6 +2428,14 @@ impl GcodeProcessConfig {
         self.filament_density_g_cm3 = self.filament_density_g_cm3.clamp(0.5, 4.0);
         self.extrusion_multiplier = self.extrusion_multiplier.clamp(0.2, 2.0);
         self.first_layer_flow_multiplier = self.first_layer_flow_multiplier.clamp(0.5, 2.0);
+        if !self.gantry_clearance_z_mm.is_finite() {
+            self.gantry_clearance_z_mm = 35.0;
+        }
+        self.gantry_clearance_z_mm = self.gantry_clearance_z_mm.clamp(0.0, 500.0);
+        if !self.max_chunk_height_mm.is_finite() {
+            self.max_chunk_height_mm = 0.0;
+        }
+        self.max_chunk_height_mm = self.max_chunk_height_mm.clamp(0.0, 500.0);
         self.first_layer_speed_mms = self.first_layer_speed_mms.clamp(5.0, 500.0);
         self.outer_wall_speed_mms = self.outer_wall_speed_mms.clamp(5.0, 600.0);
         self.inner_wall_speed_mms = self.inner_wall_speed_mms.clamp(5.0, 600.0);
@@ -4167,6 +4226,42 @@ pub const PARAMETER_DOCS: &[ParameterDoc] = &[
         default_value: "Inner -> Outer -> Backing (In-Out-In)",
         summary: "Sequence in which concentric perimeter loops are extruded on each layer.",
         details: "In-Out-In prints deep inner walls [n..2], then the visible outer wall [0] unconfined for maximum dimensional accuracy, and finally backing wall [1] to lock the outer wall in place. Outside-In prints [0..n] sequentially.",
+    },
+    ParameterDoc {
+        key: "gcode.print_sequence_mode",
+        category: "G-code General & Filament",
+        title: "Multi-Object Print Sequence",
+        units: "",
+        default_value: "Adaptive Chunked",
+        summary: "Controls how multiple objects on the same build plate are scheduled and interleaved.",
+        details: "Adaptive Chunked prints each object in clearance-bounded height chunks calculated from the local nozzle-frame clearance envelope and gantry Z-clearance, leapfrogging neighbors to minimize travel hops while preventing collisions. By Layer synchronizes objects by elevation along up_bed = -gravity_bed in serpentine order with a shared purge tower. Sequential finishes objects one at a time low-to-high.",
+    },
+    ParameterDoc {
+        key: "gcode.gantry_clearance_z_mm",
+        category: "G-code General & Filament",
+        title: "Gantry Z-Clearance Ceiling",
+        units: "mm",
+        default_value: "35.0 mm",
+        summary: "Maximum height lead above the lowest unfinished neighbor before an X-gantry or crossbar could collide.",
+        details: "Caps the safe chunk lead height in Adaptive Chunked mode and warns when Sequential packing exceeds crossbar height. Set to 0.0 for unlimited overhead clearance (e.g. a 6-axis robot arm without a gantry crossbar).",
+    },
+    ParameterDoc {
+        key: "gcode.interleave_cooling_hop",
+        category: "G-code General & Filament",
+        title: "Early Hop for Layer Cooling",
+        units: "bool",
+        default_value: "true",
+        summary: "In Adaptive Chunked mode, hop early to a neighboring object when a layer finishes faster than Target Layer Cooling Time.",
+        details: "Replaces slow-down heat soaking with productive passive cooling by printing another part before returning, improving small-feature surface finish on multi-object plates.",
+    },
+    ParameterDoc {
+        key: "gcode.max_chunk_height_mm",
+        category: "G-code General & Filament",
+        title: "Max Chunk Height Limit",
+        units: "mm",
+        default_value: "0.0 mm (Auto)",
+        summary: "Optional manual height ceiling per continuous chunk in Adaptive Chunked mode.",
+        details: "When > 0.0, limits how many vertical millimeters are printed continuously on one object before switching to another eligible object. Leave at 0.0 to maximize chunk size within the toolhead and gantry clearance envelope.",
     },
     ParameterDoc {
         key: "gcode.emit_exclude_object",

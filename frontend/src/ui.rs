@@ -13,8 +13,9 @@ use crate::calibration::{
 use crate::config::{
     lookup_parameter_doc, BedShape, BrickLayerMode, ClearancePointXZ, ClearanceProfileMode,
     FiveAxisKinematicsMode, GcodeDialect, InfillFilamentMode, ObjectFilamentMode, OrderFieldMode,
-    PointNormalHint, PrinterNetworkProtocol, PurgeMode, SlicerConfig, SolidInfillPattern,
-    SparseInfillPattern, SupportStyle, SurfaceHintMode, ToolConfig, WallPrintOrder,
+    PointNormalHint, PrintSequenceMode, PrinterNetworkProtocol, PurgeMode, SlicerConfig,
+    SolidInfillPattern, SparseInfillPattern, SupportStyle, SurfaceHintMode, ToolConfig,
+    WallPrintOrder,
 };
 use crate::field_vis::{
     high_contrast_parameter_ramp, nozzle_sdf_reference_layer_height_mm, nozzle_sdf_signed_t,
@@ -5369,6 +5370,18 @@ fn render_printer_config_tab(
                 .changed();
             param_help_button(ui, "gcode.emit_thumbnails");
         });
+        ui.horizontal(|ui| {
+            ui.label("Gantry Z-Clearance (0 = Unlimited):");
+            dirty_gcode |= ui
+                .add(
+                    egui::DragValue::new(&mut gc.gantry_clearance_z_mm)
+                        .speed(0.5)
+                        .range(0.0..=300.0)
+                        .suffix(" mm"),
+                )
+                .changed();
+            param_help_button(ui, "gcode.gantry_clearance_z_mm");
+        });
         ui.separator();
         ui.horizontal_wrapped(|ui| {
             ui.small(
@@ -8786,6 +8799,50 @@ fn render_process_config_tab(
                 });
             param_help_button(ui, "gcode.wall_print_order");
         });
+
+        ui.horizontal(|ui| {
+            ui.label("Print Sequence:");
+            egui::ComboBox::from_id_source("process_print_sequence_mode_combo")
+                .selected_text(config.gcode.print_sequence_mode.short_label())
+                .show_ui(ui, |ui| {
+                    for mode in PrintSequenceMode::ALL {
+                        gc_changed |= ui
+                            .selectable_value(
+                                &mut config.gcode.print_sequence_mode,
+                                mode,
+                                mode.label(),
+                            )
+                            .changed();
+                    }
+                });
+            param_help_button(ui, "gcode.print_sequence_mode");
+        });
+
+        if config.gcode.print_sequence_mode == PrintSequenceMode::AdaptiveChunked {
+            ui.indent("adaptive_chunked_opts", |ui| {
+                ui.horizontal(|ui| {
+                    gc_changed |= ui
+                        .checkbox(
+                            &mut config.gcode.interleave_cooling_hop,
+                            "Early Hop for Layer Cooling",
+                        )
+                        .changed();
+                    param_help_button(ui, "gcode.interleave_cooling_hop");
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Max Chunk Height (0 = Auto):");
+                    gc_changed |= ui
+                        .add(
+                            egui::DragValue::new(&mut config.gcode.max_chunk_height_mm)
+                                .speed(0.5)
+                                .range(0.0..=200.0)
+                                .suffix(" mm"),
+                        )
+                        .changed();
+                    param_help_button(ui, "gcode.max_chunk_height_mm");
+                });
+            });
+        }
 
         ui.horizontal(|ui| {
             ui.label("Brick Layers:");

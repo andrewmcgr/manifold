@@ -1730,6 +1730,10 @@ pub fn sync_field_visualization_system(
         let mut sig_hasher = std::collections::hash_map::DefaultHasher::new();
         plate.active_plate_index.hash(&mut sig_hasher);
         config.gcode.purge_mode.hash(&mut sig_hasher);
+        config.gcode.print_sequence_mode.hash(&mut sig_hasher);
+        config.gcode.gantry_clearance_z_mm.to_bits().hash(&mut sig_hasher);
+        config.gcode.interleave_cooling_hop.hash(&mut sig_hasher);
+        config.gcode.max_chunk_height_mm.to_bits().hash(&mut sig_hasher);
         config.gcode.min_purge_volume_mm3.to_bits().hash(&mut sig_hasher);
         config.gcode.purge_tower_auto_dimensions.hash(&mut sig_hasher);
         config.gcode.purge_tower_width_mm.to_bits().hash(&mut sig_hasher);
@@ -2526,16 +2530,15 @@ pub fn sync_field_visualization_system(
                 // 3. Optional G-code & purge planning across all printable objects on the active plate
                 let updated_planned_gcode: Option<Option<crate::gcode::PlannedGcodeResult>> =
                     if want_plan {
-                        let mut planned_objects: Vec<(
+                        let mut valid_specs: Vec<(
+                            u64,
                             String,
-                            crate::gcode::PlannedGcodeResult,
+                            &crate::bridge::ffi::ObjectToolpathsResult,
                             Transform,
                         )> = Vec::new();
-                        let num_printable = printable_specs.len().max(1);
-                        for (p_idx, (oid, o_name, o_tf)) in printable_specs.into_iter().enumerate()
-                        {
-                            let tp_opt = active_mixed_map.get(&oid).or_else(|| {
-                                if oid == sel_oid {
+                        for (oid, o_name, o_tf) in &printable_specs {
+                            let tp_opt = active_mixed_map.get(oid).or_else(|| {
+                                if *oid == sel_oid {
                                     active_sel_mixed.as_ref()
                                 } else {
                                     None
@@ -2543,43 +2546,43 @@ pub fn sync_field_visualization_system(
                             });
                             if let Some(tp_res) = tp_opt {
                                 if tp_res.valid && !tp_res.layers.is_empty() {
-                                    let obj_base_frac =
-                                        0.18 + 0.64 * ((p_idx as f32) / (num_printable as f32));
-                                    let obj_span_frac = 0.64 / (num_printable as f32);
-                                    let prog_ref = &progress;
-                                    let mut p =
-                                        crate::gcode::plan_and_emit_gcode_for_object_with_progress(
-                                            &o_name,
-                                            oid,
-                                            tp_res,
-                                            o_tf,
-                                            &config_clone,
-                                            Some(&|sub_f, sub_msg| {
-                                                prog_ref.set(
-                                                    obj_base_frac + sub_f * obj_span_frac,
-                                                    sub_msg,
-                                                );
-                                            }),
-                                        );
-                                    crate::gcode::refresh_planned_gcode_nozzle_sdf(
-                                        &mut p,
-                                        |xyz| ffi::sample_object_sdf(oid, xyz),
-                                    );
-                                    planned_objects.push((o_name, p, o_tf));
+                                    valid_specs.push((*oid, o_name.clone(), tp_res, *o_tf));
                                 }
                             }
                         }
 
-                        if planned_objects.is_empty() {
+                        if valid_specs.is_empty() {
                             Some(None)
                         } else {
-                            progress.set(0.83, "Combining plate G-code & metadata...");
-                            let combined =
-                                crate::gcode::combine_planned_objects_into_plate_result(
-                                    &planned_objects,
+                            let plate_inputs: Vec<crate::gcode::PlateObjectInput<'_>> = valid_specs
+                                .iter()
+                                .map(|(oid, o_name, tp_res, o_tf)| crate::gcode::PlateObjectInput {
+                                    name: o_name.as_str(),
+                                    object_id: *oid,
+                                    raw_toolpaths: tp_res,
+                                    world_tf: *o_tf,
+                                })
+                                .collect();
+                            let obj_tfs: Vec<(u64, Transform)> = valid_specs
+                                .iter()
+                                .map(|(oid, _, _, o_tf)| (*oid, *o_tf))
+                                .collect();
+                            let prog_ref = &progress;
+                            let mut planned =
+                                crate::gcode::plan_and_emit_gcode_for_plate_with_progress(
+                                    &plate_inputs,
                                     &config_clone,
+                                    Some(&|sub_f, sub_msg| {
+                                        prog_ref.set(0.18 + sub_f * 0.65, sub_msg);
+                                    }),
                                 );
-                            Some(Some(combined))
+                            progress.set(0.84, "Evaluating plate nozzle SDF clearance...");
+                            crate::gcode::refresh_planned_gcode_nozzle_sdf_for_plate(
+                                &mut planned,
+                                &obj_tfs,
+                                |oid, xyz| ffi::sample_object_sdf(oid, xyz),
+                            );
+                            Some(Some(planned))
                         }
                     } else {
                         None
@@ -11151,6 +11154,7 @@ mod tests {
                     layer_index: 0,
                     branch_id: 0,
                     isovalue: 0.2,
+                    object_id: 0,
                     segments: vec![
                         make_seg(
                             Vec3::new(0.0, 0.0, 0.2),
@@ -11174,6 +11178,7 @@ mod tests {
                     layer_index: 1,
                     branch_id: 0,
                     isovalue: 0.4,
+                    object_id: 0,
                     segments: vec![
                         make_seg(
                             Vec3::new(0.0, 0.0, 0.4),
@@ -14495,6 +14500,7 @@ mod tests {
                 layer_index: 0,
                 branch_id: 0,
                 isovalue: 0.2,
+                object_id: 0,
                 segments: Vec::new(),
             }],
             gcode_text: String::new(),

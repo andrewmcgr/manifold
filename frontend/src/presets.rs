@@ -6,8 +6,8 @@ use serde::{Deserialize, Serialize};
 use crate::config::{
     BedShape, BrickLayerMode, ClearancePointXZ, ClearanceProfileMode, FiveAxisKinematicsMode,
     GcodeDialect, LayerHeightConfig, LineWidthConfig, MoonrakerNetworkConfig, OrderFieldMode,
-    PrinterNetworkProtocol, SlicerConfig, SolidInfillPattern, SparseInfillPattern, SupportStyle,
-    ToolConfig, WallPrintOrder,
+    PrintSequenceMode, PrinterNetworkProtocol, SlicerConfig, SolidInfillPattern,
+    SparseInfillPattern, SupportStyle, ToolConfig, WallPrintOrder,
 };
 
 /// Top-level tab in the left workspace panel (`Project Setup` vs. `Configuration`).
@@ -85,6 +85,14 @@ fn approx_eq_layer_height(a: LayerHeightConfig, b: LayerHeightConfig) -> bool {
 // 1. PrinterPreset — Machine Hardware, Kinematics, Motion Limits & G-code Macros
 // ============================================================================
 
+fn default_gantry_clearance_z_mm() -> f32 {
+    35.0
+}
+
+fn default_true_preset() -> bool {
+    true
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PrinterPreset {
@@ -136,6 +144,8 @@ pub struct PrinterPreset {
     pub use_stepper_dynamics: bool,
     pub max_stepper_speed_mms: f32,
     pub z_travel_penalty: f32,
+    #[serde(default = "default_gantry_clearance_z_mm")]
+    pub gantry_clearance_z_mm: f32,
 
     // Firmware Features & Start/End G-code Templates
     pub gcode_dialect: GcodeDialect,
@@ -209,6 +219,7 @@ impl PrinterPreset {
             use_stepper_dynamics: cfg.gcode.use_stepper_dynamics,
             max_stepper_speed_mms: cfg.gcode.max_stepper_speed_mms,
             z_travel_penalty: cfg.gcode.z_travel_penalty,
+            gantry_clearance_z_mm: cfg.gcode.gantry_clearance_z_mm,
             gcode_dialect: cfg.gcode.gcode_dialect,
             enable_dynamic_pa: cfg.gcode.enable_dynamic_pa,
             enable_slicer_pa_subdivision: cfg.gcode.enable_slicer_pa_subdivision,
@@ -264,6 +275,7 @@ impl PrinterPreset {
         cfg.gcode.use_stepper_dynamics = self.use_stepper_dynamics;
         cfg.gcode.max_stepper_speed_mms = self.max_stepper_speed_mms;
         cfg.gcode.z_travel_penalty = self.z_travel_penalty;
+        cfg.gcode.gantry_clearance_z_mm = self.gantry_clearance_z_mm;
         cfg.gcode.gcode_dialect = self.gcode_dialect;
         cfg.gcode.enable_dynamic_pa = self.enable_dynamic_pa;
         cfg.gcode.enable_slicer_pa_subdivision = self.enable_slicer_pa_subdivision;
@@ -357,6 +369,7 @@ impl PrinterPreset {
             && self.use_stepper_dynamics == cfg.gcode.use_stepper_dynamics
             && approx_eq(self.max_stepper_speed_mms, cfg.gcode.max_stepper_speed_mms)
             && approx_eq(self.z_travel_penalty, cfg.gcode.z_travel_penalty)
+            && approx_eq(self.gantry_clearance_z_mm, cfg.gcode.gantry_clearance_z_mm)
             && self.gcode_dialect == cfg.gcode.gcode_dialect
             && self.enable_dynamic_pa == cfg.gcode.enable_dynamic_pa
             && self.enable_slicer_pa_subdivision == cfg.gcode.enable_slicer_pa_subdivision
@@ -863,6 +876,12 @@ pub struct ProcessPreset {
     pub orient_outer_surfaces_to_normal: bool,
     pub outer_surface_parallel_angle_deg: f32,
     pub wall_print_order: WallPrintOrder,
+    #[serde(default)]
+    pub print_sequence_mode: PrintSequenceMode,
+    #[serde(default = "default_true_preset")]
+    pub interleave_cooling_hop: bool,
+    #[serde(default)]
+    pub max_chunk_height_mm: f32,
     pub outer_wall_width: LineWidthConfig,
     pub inner_wall_width: LineWidthConfig,
     pub solid_infill_width: LineWidthConfig,
@@ -970,6 +989,9 @@ impl ProcessPreset {
             orient_outer_surfaces_to_normal: cfg.slicing.orient_outer_surfaces_to_normal,
             outer_surface_parallel_angle_deg: cfg.slicing.outer_surface_parallel_angle_deg,
             wall_print_order: cfg.gcode.wall_print_order,
+            print_sequence_mode: cfg.gcode.print_sequence_mode,
+            interleave_cooling_hop: cfg.gcode.interleave_cooling_hop,
+            max_chunk_height_mm: cfg.gcode.max_chunk_height_mm,
             outer_wall_width: cfg.slicing.outer_wall_width,
             inner_wall_width: cfg.slicing.inner_wall_width,
             solid_infill_width: cfg.slicing.solid_infill_width,
@@ -1054,6 +1076,9 @@ impl ProcessPreset {
         cfg.slicing.orient_outer_surfaces_to_normal = self.orient_outer_surfaces_to_normal;
         cfg.slicing.outer_surface_parallel_angle_deg = self.outer_surface_parallel_angle_deg;
         cfg.gcode.wall_print_order = self.wall_print_order;
+        cfg.gcode.print_sequence_mode = self.print_sequence_mode;
+        cfg.gcode.interleave_cooling_hop = self.interleave_cooling_hop;
+        cfg.gcode.max_chunk_height_mm = self.max_chunk_height_mm;
         cfg.slicing.outer_wall_width = self.outer_wall_width;
         cfg.slicing.inner_wall_width = self.inner_wall_width;
         cfg.slicing.solid_infill_width = self.solid_infill_width;
@@ -1174,6 +1199,9 @@ impl ProcessPreset {
                 cfg.slicing.outer_surface_parallel_angle_deg,
             )
             && self.wall_print_order == cfg.gcode.wall_print_order
+            && self.print_sequence_mode == cfg.gcode.print_sequence_mode
+            && self.interleave_cooling_hop == cfg.gcode.interleave_cooling_hop
+            && approx_eq(self.max_chunk_height_mm, cfg.gcode.max_chunk_height_mm)
             && approx_eq_line_width(self.outer_wall_width, cfg.slicing.outer_wall_width)
             && approx_eq_line_width(self.inner_wall_width, cfg.slicing.inner_wall_width)
             && approx_eq_line_width(self.solid_infill_width, cfg.slicing.solid_infill_width)
