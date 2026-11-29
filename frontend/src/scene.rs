@@ -8,7 +8,7 @@ use bevy::window::PrimaryWindow;
 use bevy_egui::EguiContexts;
 use wgpu::util::DeviceExt;
 
-use crate::arrange::{auto_arrange_spiral, ArrangeItem};
+use crate::arrange::{auto_arrange_plate, project_hull_shadow_xy, ArrangeItem};
 use crate::bridge::ffi::{self, RenderVertex};
 use crate::config::{
     BedShape, ClearanceProfileMode, ObjectFilamentMode, PointNormalHint, PrintSequenceMode,
@@ -1358,12 +1358,14 @@ pub fn run_auto_arrange_on_plate(
         let center_xy = 0.5 * Vec2::new(w_min.x + w_max.x, w_min.y + w_max.y);
         let center_offset_xy = center_xy - transform.translation.xy();
         let height_z = (w_max.z - w_min.z).max(0.1);
+        let hull_xy = project_hull_shadow_xy(&obj.hull, &transform);
 
         items.push(ArrangeItem {
             object_id: obj.object_id,
             half_extents_xy,
             center_offset_xy,
             height_z,
+            hull_xy,
         });
     }
 
@@ -1375,7 +1377,7 @@ pub fn run_auto_arrange_on_plate(
         return;
     }
 
-    let placements = auto_arrange_spiral(&items, &config.bed, &config.arrangement);
+    let placements = auto_arrange_plate(&items, &config.bed, &config.arrangement);
     let mut out_of_bounds_count = 0;
 
     for placement in &placements {
@@ -1388,6 +1390,12 @@ pub fn run_auto_arrange_on_plate(
             .find(|o| o.object_id == placement.object_id)
         {
             if let Ok((mut transform, _)) = transform_query.get_mut(obj.entity) {
+                if placement.rotation_z_steps % 4 != 0 {
+                    let yaw =
+                        (placement.rotation_z_steps as f32) * std::f32::consts::FRAC_PI_2;
+                    transform.rotation =
+                        (Quat::from_rotation_z(yaw) * transform.rotation).normalize();
+                }
                 transform.translation.x = placement.target_x;
                 transform.translation.y = placement.target_y;
                 snap_object_to_bed(obj, &mut transform);
@@ -1401,13 +1409,13 @@ pub fn run_auto_arrange_on_plate(
 
     if out_of_bounds_count == 0 {
         plate.status_message = format!(
-            "Auto-arranged {} printable object(s) on {} in spiral order by descending Z height.",
+            "Auto-arranged {} printable object(s) on {} using convex-hull nesting (centered on bed).",
             placements.len(),
             plate.active_plate_name()
         );
     } else {
         plate.status_message = format!(
-            "Auto-arranged {} printable object(s) on {}; warning: {} object(s) exceed current bed dimensions.",
+            "Auto-arranged {} printable object(s) on {} using convex-hull nesting; warning: {} object(s) exceed current bed dimensions.",
             placements.len(),
             plate.active_plate_name(),
             out_of_bounds_count

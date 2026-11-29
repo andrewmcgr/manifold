@@ -4308,7 +4308,14 @@ pub fn ui_workspace_system(
                             )
                             .text("Bed Margin (mm)"),
                         );
-                        if ui.button("Auto-Arrange Plate Now (Spiral)").clicked() {
+                        ui.horizontal(|ui| {
+                            ui.checkbox(
+                                &mut config.arrangement.allow_90_deg_rotations,
+                                "Allow 90° Z-Rotations",
+                            );
+                            param_help_button(ui, "arrangement.allow_90_deg_rotations");
+                        });
+                        if ui.button("Auto-Arrange Plate Now").clicked() {
                             run_auto_arrange_on_plate(&mut plate, &config, &mut object_transforms);
                         }
                     });

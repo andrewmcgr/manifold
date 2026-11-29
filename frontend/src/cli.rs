@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use bevy::prelude::*;
 use serde_json::{Map as JsonMap, Value as JsonValue};
 
-use crate::arrange::{auto_arrange_spiral, ArrangeItem};
+use crate::arrange::{auto_arrange_plate, project_hull_shadow_xy, ArrangeItem};
 use crate::bridge::ffi;
 use crate::calibration::{
     generate_em_calibration_gcode, generate_pa_calibration_gcode,
@@ -1837,20 +1837,27 @@ fn arrange_loaded_objects_on_plate(
         let center_xy = 0.5 * (min_p.xy() + max_p.xy());
         let center_offset = center_xy - tf.translation.xy();
         let height_z = (max_p.z - min_p.z).max(0.0);
+        let hull_xy = project_hull_shadow_xy(&obj.hull, tf);
         items.push(ArrangeItem {
             object_id: obj.object_id,
             half_extents_xy: half_ext,
             center_offset_xy: center_offset,
             height_z,
+            hull_xy,
         });
     }
 
-    let placements = auto_arrange_spiral(&items, &config.bed, &config.arrangement);
+    let placements = auto_arrange_plate(&items, &config.bed, &config.arrangement);
     for p in placements {
         if let Some(&idx) = indices
             .iter()
             .find(|&&i| objects[i].object_id == p.object_id)
         {
+            if p.rotation_z_steps % 4 != 0 {
+                let yaw = (p.rotation_z_steps as f32) * std::f32::consts::FRAC_PI_2;
+                transforms[idx].rotation =
+                    (Quat::from_rotation_z(yaw) * transforms[idx].rotation).normalize();
+            }
             transforms[idx].translation.x = p.target_x;
             transforms[idx].translation.y = p.target_y;
             let (min_p, _) = compute_loaded_object_world_aabb(&objects[idx], &transforms[idx]);

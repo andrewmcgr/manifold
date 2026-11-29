@@ -805,11 +805,14 @@ impl Default for PrintBedConfig {
 
 /// Parameters controlling automatic part arrangement on the build plate.
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ArrangementConfig {
     /// Minimum XY clearance between adjacent objects (mm).
     pub part_clearance_mm: f32,
     /// Minimum margin from the outer edge of the build plate (mm).
     pub bed_edge_margin_mm: f32,
+    /// Allow nesting packer to rotate parts in 90-degree increments around the bed normal.
+    pub allow_90_deg_rotations: bool,
     /// Angular step size (radians) when searching along the Archimedean spiral.
     pub spiral_angle_step_rad: f32,
     /// Radial pitch per revolution (mm) of the Archimedean spiral.
@@ -821,6 +824,7 @@ impl Default for ArrangementConfig {
         Self {
             part_clearance_mm: 4.0,
             bed_edge_margin_mm: 5.0,
+            allow_90_deg_rotations: true,
             spiral_angle_step_rad: 0.20,
             spiral_radial_pitch_mm: 8.0,
         }
@@ -4823,8 +4827,17 @@ pub const PARAMETER_DOCS: &[ParameterDoc] = &[
         title: "Auto-Arrangement Part Clearance & Bed Margin",
         units: "mm",
         default_value: "4.0 mm clearance / 5.0 mm margin",
-        summary: "Minimum XY gap between parts and safety margin from the build plate edge during spiral auto-arrangement.",
-        details: "Increase `Part Clearance` when printing tall non-planar parts sequentially or when using wide toolhead shrouds.",
+        summary: "Minimum XY gap between convex hull shadows and safety margin from the build plate edge during convex-hull nesting.",
+        details: "Auto-arrangement uses exact 2D convex-hull No-Fit Polygons (NFP) expanded by `Part Clearance`, searches multiple placement orderings with local compaction, and centers the resulting arrangement's bounding box on the bed. Increase `Part Clearance` when printing tall parts sequentially.",
+    },
+    ParameterDoc {
+        key: "arrangement.allow_90_deg_rotations",
+        category: "Print Bed & Arrangement",
+        title: "Allow 90° Z-Rotations in Auto-Arrange",
+        units: "bool",
+        default_value: "true",
+        summary: "Permits auto-arrangement to test 0°, 90°, 180°, and 270° Z-rotations per part for tighter convex-hull nesting.",
+        details: "When enabled, each object can rotate in 90° increments around the bed +Z axis so diagonal edges and complementary shapes nest tightly inside pockets and align with rectangular or circular beds.",
     },
 
     // --- Network Printing (Moonraker / PrusaLink) ---
