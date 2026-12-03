@@ -1484,6 +1484,10 @@ pub fn execute_headless_slice(opts: &SliceCommandOptions) -> Result<HeadlessSlic
                 indices: obj.indices.clone(),
                 filament_mode: obj.filament_mode,
                 custom_color_srgba: obj.custom_color_srgba,
+                triangle_filament_slots: obj.triangle_filament_slots.clone(),
+                vertex_filament_slots: obj.vertex_filament_slots.clone(),
+                triangle_colors_rgba: obj.triangle_colors_rgba.clone(),
+                vertex_colors_rgba: obj.vertex_colors_rgba.clone(),
             })
             .collect();
         save_project_to_3mf(save_3mf, &plate_names, &export_list, &config)?;

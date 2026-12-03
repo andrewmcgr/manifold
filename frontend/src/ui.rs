@@ -2345,6 +2345,10 @@ pub fn ui_workspace_system(
                         indices: obj.indices.clone(),
                         filament_mode: obj.filament_mode,
                         custom_color_srgba: obj.custom_color_srgba,
+                        triangle_filament_slots: obj.triangle_filament_slots.clone(),
+                        vertex_filament_slots: obj.vertex_filament_slots.clone(),
+                        triangle_colors_rgba: obj.triangle_colors_rgba.clone(),
+                        vertex_colors_rgba: obj.vertex_colors_rgba.clone(),
                     });
                 }
                 let plate_names_snapshot = plate.plate_names();

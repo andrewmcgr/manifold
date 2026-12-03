@@ -66,6 +66,10 @@ pub struct ExportableObject {
     pub indices: Vec<u32>,
     pub filament_mode: ObjectFilamentMode,
     pub custom_color_srgba: Option<[f32; 4]>,
+    pub triangle_filament_slots: Vec<u8>,
+    pub vertex_filament_slots: Vec<u8>,
+    pub triangle_colors_rgba: Vec<u32>,
+    pub vertex_colors_rgba: Vec<[u8; 4]>,
 }
 
 /// Parsed `<plate>` block from `Metadata/model_settings.config` (OrcaSlicer / Bambu Studio / PrusaSlicer).
@@ -1622,8 +1626,617 @@ fn load_embedded_step_bytes(
     Some(loaded)
 }
 
-/// Saves the current multi-plate build arrangement, meshes, embedded STEP B-Rep geometry
-/// (when available), and `SlicerConfig` into a standards-compliant `.3mf` archive.
+/// Encodes a 0-based multi-material slot index (`0..=17`) as a PrusaSlicer / OrcaSlicer /
+/// Bambu Studio `paint_color` / `slic3rpe:mmu_segmentation` leaf nibble string (read right-to-left).
+fn encode_mmu_leaf_state_hex(slot: u8) -> Option<String> {
+    let state = slot.checked_add(1)?;
+    match state {
+        1 => Some("4".to_string()),
+        2 => Some("8".to_string()),
+        3..=18 => Some(format!("{:X}C", state - 3)),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum ExportObjectColorMode {
+    DiscreteSlots {
+        base_slot: u8,
+        bm_id: usize,
+        emit_paint_tri0: bool,
+    },
+    TrueColorTriangles {
+        cg_id: usize,
+    },
+    TrueColorVertices {
+        cg_id: usize,
+    },
+    UniformSlot {
+        bm_id: usize,
+        slot: u8,
+        emit_paint_tri0: bool,
+    },
+    UniformColorGroup {
+        cg_id: usize,
+        color_idx: usize,
+    },
+    Uncolored,
+}
+
+impl ExportObjectColorMode {
+    fn extruder_one_based(self) -> Option<u8> {
+        match self {
+            Self::DiscreteSlots { base_slot, .. } | Self::UniformSlot { slot: base_slot, .. } => {
+                base_slot.checked_add(1)
+            }
+            _ => None,
+        }
+    }
+
+    fn object_pid_pindex(self) -> Option<(usize, usize)> {
+        match self {
+            Self::DiscreteSlots {
+                base_slot, bm_id, ..
+            } => Some((bm_id, base_slot as usize)),
+            Self::UniformSlot { bm_id, slot, .. } => Some((bm_id, slot as usize)),
+            Self::UniformColorGroup { cg_id, color_idx } => Some((cg_id, color_idx)),
+            Self::TrueColorTriangles { cg_id } | Self::TrueColorVertices { cg_id } => {
+                Some((cg_id, 0))
+            }
+            Self::Uncolored => None,
+        }
+    }
+}
+
+struct PreparedExportPalette {
+    effective_slots: Vec<ThreeMfFilamentSlot>,
+    color_group_palette: Vec<u32>,
+    color_group_map: HashMap<u32, usize>,
+    base_materials_id: Option<usize>,
+    color_group_id: Option<usize>,
+    object_xml_ids: Vec<usize>,
+    object_modes: Vec<ExportObjectColorMode>,
+    any_mmu_paint: bool,
+}
+
+fn normalized_slot_hex(slot: &ThreeMfFilamentSlot) -> String {
+    if let Some(rgba) = color_optics::parse_color_encoding_rgba8(&slot.color_hex) {
+        color_optics::format_hex_rgba(rgba)
+    } else {
+        ThreeMfFilamentSlot::format_hex_color(slot.color_srgba)
+    }
+}
+
+fn ensure_slot_capacity(
+    slots: &mut Vec<ThreeMfFilamentSlot>,
+    needed_len: usize,
+    config: &SlicerConfig,
+) {
+    let tool_count = config.tools.len().max(1);
+    while slots.len() < needed_len {
+        let idx = slots.len();
+        let mut slot = ThreeMfFilamentSlot::default_for_slot(idx, idx % tool_count);
+        if idx < 16 {
+            let cfg_rgba = config.color_srgba_for_filament_slot(idx as u8);
+            slot.color_srgba = cfg_rgba;
+            slot.color_hex = ThreeMfFilamentSlot::format_hex_color(cfg_rgba);
+        }
+        slots.push(slot);
+    }
+}
+
+fn register_color_group_entry(
+    packed: u32,
+    palette: &mut Vec<u32>,
+    map: &mut HashMap<u32, usize>,
+) -> usize {
+    if let Some(&idx) = map.get(&packed) {
+        idx
+    } else {
+        let idx = palette.len();
+        palette.push(packed);
+        map.insert(packed, idx);
+        idx
+    }
+}
+
+fn find_or_push_tool_slot(
+    slots: &mut Vec<ThreeMfFilamentSlot>,
+    tool_idx: usize,
+    config: &SlicerConfig,
+) -> Option<u8> {
+    if let Some(existing) = slots
+        .iter()
+        .position(|s| !s.is_virtual_mix() && s.tool_index == tool_idx)
+    {
+        return u8::try_from(existing).ok();
+    }
+    let tool = config.tools.get(tool_idx)?;
+    let idx = slots.len();
+    let idx_u8 = u8::try_from(idx).ok()?;
+    let hex = if let Some(rgba) = color_optics::parse_color_encoding_rgba8(&tool.filament_color_hex)
+    {
+        color_optics::format_hex_rgba(rgba)
+    } else {
+        ThreeMfFilamentSlot::format_hex_color(tool.filament_color_srgba)
+    };
+    let ftype = if tool.filament_type.trim().is_empty() {
+        "PLA".to_string()
+    } else {
+        tool.filament_type.trim().to_string()
+    };
+    let name = if tool.name.trim().is_empty() {
+        format!("Tool T{} ({} {})", tool.id, ftype, hex)
+    } else {
+        tool.name.clone()
+    };
+    slots.push(ThreeMfFilamentSlot {
+        slot_index: idx as u32,
+        name,
+        filament_type: ftype,
+        color_hex: hex,
+        color_srgba: tool.filament_color_srgba,
+        tool_index: tool_idx,
+        dither_components: Vec::new(),
+        dither_mode: Default::default(),
+    });
+    Some(idx_u8)
+}
+
+fn prepare_3mf_export_palette(
+    objects: &[ExportableObject],
+    config: &SlicerConfig,
+) -> PreparedExportPalette {
+    let mut effective_slots = config.filament_slots.clone();
+    for (idx, slot) in effective_slots.iter_mut().enumerate() {
+        slot.slot_index = idx as u32;
+        if slot.color_hex.trim().is_empty() {
+            slot.color_hex = ThreeMfFilamentSlot::format_hex_color(slot.color_srgba);
+        }
+        if slot.filament_type.trim().is_empty() {
+            slot.filament_type = "PLA".to_string();
+        }
+        if slot.name.trim().is_empty() {
+            slot.name = format!("Filament #{}", idx + 1);
+        }
+    }
+
+    let mut color_group_palette = Vec::new();
+    let mut color_group_map = HashMap::new();
+
+    #[derive(Clone, Copy)]
+    enum RawClassification {
+        DiscreteSlots { base_slot: u8, emit_paint_tri0: bool },
+        TrueColorTriangles,
+        TrueColorVertices,
+        UniformSlot { slot: u8, emit_paint_tri0: bool },
+        UniformColorGroup { color_idx: usize },
+        Uncolored,
+    }
+
+    let mut raw_modes = Vec::with_capacity(objects.len());
+    for obj in objects {
+        let num_tris = obj.indices.len() / 3;
+        let has_tri_slots = obj.triangle_filament_slots.len() == num_tris && num_tris > 0;
+        let has_vert_slots =
+            obj.vertex_filament_slots.len() == obj.vertices.len() && !obj.vertices.is_empty();
+        let has_vert_colors =
+            obj.vertex_colors_rgba.len() == obj.vertices.len() && !obj.vertices.is_empty();
+        let has_tri_colors = obj.triangle_colors_rgba.len() == num_tris && num_tris > 0;
+        let has_discrete_slots =
+            has_tri_slots && (has_vert_slots || (!has_vert_colors && !has_tri_colors));
+
+        if has_discrete_slots {
+            let mut counts = [0usize; 256];
+            let mut max_slot = 0u8;
+            for &s in &obj.triangle_filament_slots {
+                counts[s as usize] += 1;
+                max_slot = max_slot.max(s);
+            }
+            ensure_slot_capacity(&mut effective_slots, max_slot as usize + 1, config);
+            let mut base_slot = 0u8;
+            let mut best_count = 0usize;
+            for (slot_idx, &count) in counts.iter().enumerate() {
+                if count > best_count {
+                    best_count = count;
+                    base_slot = slot_idx as u8;
+                }
+            }
+            let any_non_base = best_count < num_tris;
+            let emit_paint_tri0 = !any_non_base && base_slot == 0;
+            raw_modes.push(RawClassification::DiscreteSlots {
+                base_slot,
+                emit_paint_tri0,
+            });
+        } else if has_tri_colors {
+            for &packed in &obj.triangle_colors_rgba {
+                register_color_group_entry(
+                    packed,
+                    &mut color_group_palette,
+                    &mut color_group_map,
+                );
+            }
+            raw_modes.push(RawClassification::TrueColorTriangles);
+        } else if has_vert_colors {
+            for &rgba in &obj.vertex_colors_rgba {
+                register_color_group_entry(
+                    color_optics::pack_rgba8(rgba),
+                    &mut color_group_palette,
+                    &mut color_group_map,
+                );
+            }
+            raw_modes.push(RawClassification::TrueColorVertices);
+        } else {
+            match obj.filament_mode {
+                ObjectFilamentMode::FilamentSlot(s) => {
+                    ensure_slot_capacity(&mut effective_slots, s as usize + 1, config);
+                    raw_modes.push(RawClassification::UniformSlot {
+                        slot: s,
+                        emit_paint_tri0: s == 0 && num_tris > 0,
+                    });
+                }
+                ObjectFilamentMode::SingleTool(tool_idx) => {
+                    if let Some(slot) = find_or_push_tool_slot(&mut effective_slots, tool_idx, config) {
+                        raw_modes.push(RawClassification::UniformSlot {
+                            slot,
+                            emit_paint_tri0: slot == 0 && num_tris > 0,
+                        });
+                    } else if let Some(srgba) = obj.custom_color_srgba {
+                        let packed = color_optics::pack_rgba8(color_optics::srgba_to_rgba8(srgba));
+                        let color_idx = register_color_group_entry(
+                            packed,
+                            &mut color_group_palette,
+                            &mut color_group_map,
+                        );
+                        raw_modes.push(RawClassification::UniformColorGroup { color_idx });
+                    } else {
+                        raw_modes.push(RawClassification::Uncolored);
+                    }
+                }
+                _ => {
+                    if let Some(srgba) = obj.custom_color_srgba {
+                        let packed = color_optics::pack_rgba8(color_optics::srgba_to_rgba8(srgba));
+                        let color_idx = register_color_group_entry(
+                            packed,
+                            &mut color_group_palette,
+                            &mut color_group_map,
+                        );
+                        raw_modes.push(RawClassification::UniformColorGroup { color_idx });
+                    } else {
+                        raw_modes.push(RawClassification::Uncolored);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut next_res_id = 1usize;
+    let alloc_id = |next: &mut usize| -> usize {
+        let id = *next;
+        *next += 1;
+        id
+    };
+
+    let base_materials_id = if !effective_slots.is_empty() {
+        Some(alloc_id(&mut next_res_id))
+    } else {
+        None
+    };
+    let color_group_id = if !color_group_palette.is_empty() {
+        Some(alloc_id(&mut next_res_id))
+    } else {
+        None
+    };
+    let object_xml_ids: Vec<usize> = (0..objects.len()).map(|_| alloc_id(&mut next_res_id)).collect();
+
+    let mut any_mmu_paint = false;
+    let object_modes = raw_modes
+        .into_iter()
+        .enumerate()
+        .map(|(obj_idx, raw)| match raw {
+            RawClassification::DiscreteSlots {
+                base_slot,
+                emit_paint_tri0,
+            } => {
+                if emit_paint_tri0
+                    || objects[obj_idx]
+                        .triangle_filament_slots
+                        .iter()
+                        .any(|&s| s != base_slot && encode_mmu_leaf_state_hex(s).is_some())
+                {
+                    any_mmu_paint = true;
+                }
+                ExportObjectColorMode::DiscreteSlots {
+                    base_slot,
+                    bm_id: base_materials_id.expect("basematerials id"),
+                    emit_paint_tri0,
+                }
+            }
+            RawClassification::TrueColorTriangles => ExportObjectColorMode::TrueColorTriangles {
+                cg_id: color_group_id.expect("colorgroup id"),
+            },
+            RawClassification::TrueColorVertices => ExportObjectColorMode::TrueColorVertices {
+                cg_id: color_group_id.expect("colorgroup id"),
+            },
+            RawClassification::UniformSlot {
+                slot,
+                emit_paint_tri0,
+            } => {
+                if emit_paint_tri0 {
+                    any_mmu_paint = true;
+                }
+                ExportObjectColorMode::UniformSlot {
+                    bm_id: base_materials_id.expect("basematerials id"),
+                    slot,
+                    emit_paint_tri0,
+                }
+            }
+            RawClassification::UniformColorGroup { color_idx } => {
+                ExportObjectColorMode::UniformColorGroup {
+                    cg_id: color_group_id.expect("colorgroup id"),
+                    color_idx,
+                }
+            }
+            RawClassification::Uncolored => ExportObjectColorMode::Uncolored,
+        })
+        .collect();
+
+    PreparedExportPalette {
+        effective_slots,
+        color_group_palette,
+        color_group_map,
+        base_materials_id,
+        color_group_id,
+        object_xml_ids,
+        object_modes,
+        any_mmu_paint,
+    }
+}
+
+fn write_3mf_model_xml<W: Write>(
+    writer: W,
+    objects: &[ExportableObject],
+    prep: &PreparedExportPalette,
+) -> Result<(), String> {
+    let mut w = std::io::BufWriter::with_capacity(256 * 1024, writer);
+    let io_err = |e: std::io::Error| format!("Failed writing 3D/3dmodel.model: {e}");
+
+    writeln!(
+        w,
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+         <model unit=\"millimeter\" xml:lang=\"en-US\" xmlns=\"http://schemas.microsoft.com/3dmanufacturing/core/2015/02\" xmlns:m=\"http://schemas.microsoft.com/3dmanufacturing/material/2015/02\" xmlns:slic3rpe=\"http://schemas.slic3r.org/3mf/2017/06\">\n  \
+         <metadata name=\"Application\">Manifold2 Non-Planar Slicer</metadata>"
+    )
+    .map_err(io_err)?;
+
+    if prep.any_mmu_paint {
+        writeln!(
+            w,
+            "  <metadata name=\"slic3rpe:Version3mf\">1</metadata>\n  \
+             <metadata name=\"slic3rpe:MmPaintingVersion\">1</metadata>"
+        )
+        .map_err(io_err)?;
+    }
+
+    writeln!(w, "  <resources>").map_err(io_err)?;
+
+    if let Some(bm_id) = prep.base_materials_id {
+        writeln!(w, "    <basematerials id=\"{bm_id}\">").map_err(io_err)?;
+        for slot in &prep.effective_slots {
+            let escaped_name = escape_xml_attr(&slot.name);
+            let hex = normalized_slot_hex(slot);
+            writeln!(w, "      <base name=\"{escaped_name}\" displaycolor=\"{hex}\"/>")
+                .map_err(io_err)?;
+        }
+        writeln!(w, "    </basematerials>").map_err(io_err)?;
+    }
+
+    if let Some(cg_id) = prep.color_group_id {
+        writeln!(w, "    <m:colorgroup id=\"{cg_id}\">").map_err(io_err)?;
+        for &packed in &prep.color_group_palette {
+            let hex = color_optics::format_hex_rgba(color_optics::unpack_rgba8(packed));
+            writeln!(w, "      <m:color color=\"{hex}\"/>").map_err(io_err)?;
+        }
+        writeln!(w, "    </m:colorgroup>").map_err(io_err)?;
+    }
+
+    for ((obj, &xml_id), &mode) in objects
+        .iter()
+        .zip(prep.object_xml_ids.iter())
+        .zip(prep.object_modes.iter())
+    {
+        let escaped_name = escape_xml_attr(&obj.name);
+        if let Some((pid, pindex)) = mode.object_pid_pindex() {
+            writeln!(
+                w,
+                "    <object id=\"{xml_id}\" name=\"{escaped_name}\" type=\"model\" pid=\"{pid}\" pindex=\"{pindex}\">\n      <mesh>\n        <vertices>"
+            )
+            .map_err(io_err)?;
+        } else {
+            writeln!(
+                w,
+                "    <object id=\"{xml_id}\" name=\"{escaped_name}\" type=\"model\">\n      <mesh>\n        <vertices>"
+            )
+            .map_err(io_err)?;
+        }
+
+        for v in &obj.vertices {
+            writeln!(
+                w,
+                "          <vertex x=\"{:.6}\" y=\"{:.6}\" z=\"{:.6}\"/>",
+                v.x, v.y, v.z
+            )
+            .map_err(io_err)?;
+        }
+        writeln!(w, "        </vertices>\n        <triangles>").map_err(io_err)?;
+
+        for (t_idx, tri) in obj.indices.chunks_exact(3).enumerate() {
+            let (v0, v1, v2) = (tri[0], tri[1], tri[2]);
+            match mode {
+                ExportObjectColorMode::DiscreteSlots {
+                    base_slot,
+                    bm_id,
+                    emit_paint_tri0,
+                } => {
+                    let slot = obj.triangle_filament_slots[t_idx];
+                    let mmu_hex = if slot != base_slot || (emit_paint_tri0 && t_idx == 0) {
+                        encode_mmu_leaf_state_hex(slot)
+                    } else {
+                        None
+                    };
+                    if let Some(hex) = mmu_hex {
+                        writeln!(
+                            w,
+                            "          <triangle v1=\"{v0}\" v2=\"{v1}\" v3=\"{v2}\" pid=\"{bm_id}\" p1=\"{slot}\" paint_color=\"{hex}\" slic3rpe:mmu_segmentation=\"{hex}\"/>"
+                        )
+                        .map_err(io_err)?;
+                    } else {
+                        writeln!(
+                            w,
+                            "          <triangle v1=\"{v0}\" v2=\"{v1}\" v3=\"{v2}\" pid=\"{bm_id}\" p1=\"{slot}\"/>"
+                        )
+                        .map_err(io_err)?;
+                    }
+                }
+                ExportObjectColorMode::TrueColorTriangles { cg_id } => {
+                    let c_idx = prep
+                        .color_group_map
+                        .get(&obj.triangle_colors_rgba[t_idx])
+                        .copied()
+                        .unwrap_or(0);
+                    writeln!(
+                        w,
+                        "          <triangle v1=\"{v0}\" v2=\"{v1}\" v3=\"{v2}\" pid=\"{cg_id}\" p1=\"{c_idx}\"/>"
+                    )
+                    .map_err(io_err)?;
+                }
+                ExportObjectColorMode::TrueColorVertices { cg_id } => {
+                    let c0 = prep
+                        .color_group_map
+                        .get(&color_optics::pack_rgba8(obj.vertex_colors_rgba[v0 as usize]))
+                        .copied()
+                        .unwrap_or(0);
+                    let c1 = prep
+                        .color_group_map
+                        .get(&color_optics::pack_rgba8(obj.vertex_colors_rgba[v1 as usize]))
+                        .copied()
+                        .unwrap_or(0);
+                    let c2 = prep
+                        .color_group_map
+                        .get(&color_optics::pack_rgba8(obj.vertex_colors_rgba[v2 as usize]))
+                        .copied()
+                        .unwrap_or(0);
+                    writeln!(
+                        w,
+                        "          <triangle v1=\"{v0}\" v2=\"{v1}\" v3=\"{v2}\" pid=\"{cg_id}\" p1=\"{c0}\" p2=\"{c1}\" p3=\"{c2}\"/>"
+                    )
+                    .map_err(io_err)?;
+                }
+                ExportObjectColorMode::UniformSlot {
+                    bm_id,
+                    slot,
+                    emit_paint_tri0,
+                } => {
+                    if emit_paint_tri0 && t_idx == 0 {
+                        if let Some(hex) = encode_mmu_leaf_state_hex(slot) {
+                            writeln!(
+                                w,
+                                "          <triangle v1=\"{v0}\" v2=\"{v1}\" v3=\"{v2}\" pid=\"{bm_id}\" p1=\"{slot}\" paint_color=\"{hex}\" slic3rpe:mmu_segmentation=\"{hex}\"/>"
+                            )
+                            .map_err(io_err)?;
+                            continue;
+                        }
+                    }
+                    writeln!(
+                        w,
+                        "          <triangle v1=\"{v0}\" v2=\"{v1}\" v3=\"{v2}\" pid=\"{bm_id}\" p1=\"{slot}\"/>"
+                    )
+                    .map_err(io_err)?;
+                }
+                ExportObjectColorMode::UniformColorGroup { cg_id, color_idx } => {
+                    writeln!(
+                        w,
+                        "          <triangle v1=\"{v0}\" v2=\"{v1}\" v3=\"{v2}\" pid=\"{cg_id}\" p1=\"{color_idx}\"/>"
+                    )
+                    .map_err(io_err)?;
+                }
+                ExportObjectColorMode::Uncolored => {
+                    writeln!(w, "          <triangle v1=\"{v0}\" v2=\"{v1}\" v3=\"{v2}\"/>")
+                        .map_err(io_err)?;
+                }
+            }
+        }
+
+        writeln!(
+            w,
+            "        </triangles>\n      </mesh>\n    </object>"
+        )
+        .map_err(io_err)?;
+    }
+
+    writeln!(w, "  </resources>\n  <build>").map_err(io_err)?;
+    for (obj, &xml_id) in objects.iter().zip(prep.object_xml_ids.iter()) {
+        let transform_str = format_3mf_transform(&obj.transform);
+        let printable_str = if obj.printable { "1" } else { "0" };
+        writeln!(
+            w,
+            "    <item objectid=\"{xml_id}\" transform=\"{transform_str}\" printable=\"{printable_str}\"/>"
+        )
+        .map_err(io_err)?;
+    }
+    writeln!(w, "  </build>\n</model>").map_err(io_err)?;
+    w.flush().map_err(io_err)?;
+    Ok(())
+}
+
+fn build_slicer_filament_configs(slots: &[ThreeMfFilamentSlot]) -> (String, String) {
+    let hex_list: Vec<String> = slots.iter().map(normalized_slot_hex).collect();
+    let type_list: Vec<String> = slots
+        .iter()
+        .map(|s| {
+            let trimmed = s.filament_type.trim();
+            if trimmed.is_empty() {
+                "PLA".to_string()
+            } else {
+                trimmed.to_string()
+            }
+        })
+        .collect();
+
+    let project_json = serde_json::json!({
+        "filament_colour": hex_list,
+        "extruder_colour": hex_list,
+        "filament_type": type_list,
+    });
+    let project_settings =
+        serde_json::to_string_pretty(&project_json).unwrap_or_else(|_| "{}".to_string());
+
+    let hex_joined = hex_list.join(";");
+    let type_joined = type_list.join(";");
+    let slic3r_pe_config = format!(
+        "# generated by Manifold2 Non-Planar Slicer\n\
+         extruder_colour = {hex_joined}\n\
+         filament_colour = {hex_joined}\n\
+         filament_type = {type_joined}\n"
+    );
+
+    (project_settings, slic3r_pe_config)
+}
+
+fn write_zip_bytes_entry(
+    zip: &mut ZipWriter<File>,
+    entry_name: &str,
+    bytes: &[u8],
+    options: SimpleFileOptions,
+) -> Result<(), String> {
+    zip.start_file(entry_name, options)
+        .map_err(|e| e.to_string())?;
+    zip.write_all(bytes).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Saves the current multi-plate build arrangement, meshes, color/MMU paint data, embedded
+/// STEP B-Rep geometry (when available), and `SlicerConfig` into a standards-compliant `.3mf` archive.
 pub fn save_project_to_3mf(
     out_path: &Path,
     plate_names: &[String],
@@ -1644,81 +2257,61 @@ pub fn save_project_to_3mf(
   <Default Extension="toml" ContentType="application/toml"/>
   <Default Extension="step" ContentType="application/step"/>
 </Types>"#;
-    zip.start_file("[Content_Types].xml", options)
-        .map_err(|e| e.to_string())?;
-    zip.write_all(content_types_xml.as_bytes())
-        .map_err(|e| e.to_string())?;
+    write_zip_bytes_entry(&mut zip, "[Content_Types].xml", content_types_xml.as_bytes(), options)?;
 
     // 2. Write `_rels/.rels`
     let rels_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
 <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
   <Relationship Target="/3D/3dmodel.model" Id="rel0" Type="http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel"/>
 </Relationships>"#;
-    zip.start_file("_rels/.rels", options)
-        .map_err(|e| e.to_string())?;
-    zip.write_all(rels_xml.as_bytes())
-        .map_err(|e| e.to_string())?;
+    write_zip_bytes_entry(&mut zip, "_rels/.rels", rels_xml.as_bytes(), options)?;
 
-    // 3. Write `3D/3dmodel.model` containing all object meshes and their 3x4 `<item transform="..."/>`
-    let mut model_xml = String::with_capacity(65536);
-    model_xml.push_str(
-        r#"<?xml version="1.0" encoding="UTF-8"?>
-<model unit="millimeter" xml:lang="en-US" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02">
-  <metadata name="Application">Manifold2 Non-Planar Slicer</metadata>
-  <resources>
-"#,
-    );
-
-    for (idx, obj) in objects.iter().enumerate() {
-        let xml_id = idx + 1;
-        let escaped_name = escape_xml_attr(&obj.name);
-        model_xml.push_str(&format!(
-            "    <object id=\"{xml_id}\" name=\"{escaped_name}\" type=\"model\">\n      <mesh>\n        <vertices>\n"
-        ));
-        for v in &obj.vertices {
-            model_xml.push_str(&format!(
-                "          <vertex x=\"{:.6}\" y=\"{:.6}\" z=\"{:.6}\"/>\n",
-                v.x, v.y, v.z
-            ));
-        }
-        model_xml.push_str("        </vertices>\n        <triangles>\n");
-        for tri in obj.indices.chunks_exact(3) {
-            model_xml.push_str(&format!(
-                "          <triangle v1=\"{}\" v2=\"{}\" v3=\"{}\"/>\n",
-                tri[0], tri[1], tri[2]
-            ));
-        }
-        model_xml.push_str("        </triangles>\n      </mesh>\n    </object>\n");
-    }
-
-    model_xml.push_str("  </resources>\n  <build>\n");
-    for (idx, obj) in objects.iter().enumerate() {
-        let xml_id = idx + 1;
-        let transform_str = format_3mf_transform(&obj.transform);
-        let printable_str = if obj.printable { "1" } else { "0" };
-        model_xml.push_str(&format!(
-            "    <item objectid=\"{xml_id}\" transform=\"{transform_str}\" printable=\"{printable_str}\"/>\n"
-        ));
-    }
-    model_xml.push_str("  </build>\n</model>\n");
-
+    // 3. Prepare color/material palette and stream `3D/3dmodel.model`
+    let prep = prepare_3mf_export_palette(objects, config);
     zip.start_file("3D/3dmodel.model", options)
         .map_err(|e| e.to_string())?;
-    zip.write_all(model_xml.as_bytes())
-        .map_err(|e| e.to_string())?;
+    write_3mf_model_xml(&mut zip, objects, &prep)?;
 
-    // 4. Write `Metadata/model_settings.config` for multi-plate cross-slicer compatibility
+    // 4. Write `Metadata/model_settings.config` (Orca/Bambu multi-plate + extruder assignment)
+    //    and `Metadata/Slic3r_PE_model.config` (PrusaSlicer object/volume extruder assignment)
     let max_obj_plate = objects.iter().map(|o| o.plate_index).max().unwrap_or(0);
     let total_plates = plate_names.len().max(max_obj_plate + 1).max(1);
     let mut model_settings_xml = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<config>\n");
-    for (idx, obj) in objects.iter().enumerate() {
-        let xml_id = idx + 1;
+    let mut slic3r_model_xml =
+        String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<objects>\n");
+
+    for ((obj, &xml_id), &mode) in objects
+        .iter()
+        .zip(prep.object_xml_ids.iter())
+        .zip(prep.object_modes.iter())
+    {
         let escaped_name = escape_xml_attr(&obj.name);
         let printable_str = if obj.printable { "1" } else { "0" };
         model_settings_xml.push_str(&format!(
-            "  <object id=\"{xml_id}\">\n    <metadata key=\"name\" value=\"{escaped_name}\"/>\n    <metadata key=\"printable\" value=\"{printable_str}\"/>\n  </object>\n"
+            "  <object id=\"{xml_id}\">\n    <metadata key=\"name\" value=\"{escaped_name}\"/>\n    <metadata key=\"printable\" value=\"{printable_str}\"/>\n"
         ));
+        if let Some(ext) = mode.extruder_one_based() {
+            model_settings_xml.push_str(&format!(
+                "    <metadata key=\"extruder\" value=\"{ext}\"/>\n"
+            ));
+        }
+        model_settings_xml.push_str("  </object>\n");
+
+        if let Some(ext) = mode.extruder_one_based() {
+            let num_tris = obj.indices.len() / 3;
+            slic3r_model_xml.push_str(&format!(
+                "  <object id=\"{xml_id}\" instances_count=\"1\">\n    <metadata type=\"object\" key=\"name\" value=\"{escaped_name}\"/>\n    <metadata type=\"object\" key=\"extruder\" value=\"{ext}\"/>\n"
+            ));
+            if num_tris > 0 {
+                let last_id = num_tris - 1;
+                slic3r_model_xml.push_str(&format!(
+                    "    <volume firstid=\"0\" lastid=\"{last_id}\">\n      <metadata type=\"volume\" key=\"name\" value=\"{escaped_name}\"/>\n      <metadata type=\"volume\" key=\"extruder\" value=\"{ext}\"/>\n    </volume>\n"
+                ));
+            }
+            slic3r_model_xml.push_str("  </object>\n");
+        }
     }
+
     for p_idx in 0..total_plates {
         let plater_id = p_idx + 1;
         let p_name = plate_names
@@ -1729,9 +2322,8 @@ pub fn save_project_to_3mf(
         model_settings_xml.push_str(&format!(
             "  <plate>\n    <metadata key=\"plater_id\" value=\"{plater_id}\"/>\n    <metadata key=\"plater_name\" value=\"{escaped_pname}\"/>\n"
         ));
-        for (idx, obj) in objects.iter().enumerate() {
+        for (obj, &xml_id) in objects.iter().zip(prep.object_xml_ids.iter()) {
             if obj.plate_index == p_idx {
-                let xml_id = idx + 1;
                 let printable_str = if obj.printable { "1" } else { "0" };
                 model_settings_xml.push_str(&format!(
                     "    <model_instance>\n      <metadata key=\"object_id\" value=\"{xml_id}\"/>\n      <metadata key=\"instance_id\" value=\"0\"/>\n      <metadata key=\"printable\" value=\"{printable_str}\"/>\n    </model_instance>\n"
@@ -1741,19 +2333,59 @@ pub fn save_project_to_3mf(
         model_settings_xml.push_str("  </plate>\n");
     }
     model_settings_xml.push_str("</config>\n");
-    zip.start_file(MODEL_SETTINGS_CONFIG_ENTRY, options)
-        .map_err(|e| e.to_string())?;
-    zip.write_all(model_settings_xml.as_bytes())
-        .map_err(|e| e.to_string())?;
+    slic3r_model_xml.push_str("</objects>\n");
 
-    // 5. Embed `/Metadata/manifold2_config.toml`
-    let config_toml = config
-        .to_toml_string()
-        .map_err(|e| format!("Failed to serialize SlicerConfig: {e}"))?;
-    zip.start_file(MANIFOLD_CONFIG_ENTRY, options)
-        .map_err(|e| e.to_string())?;
-    zip.write_all(config_toml.as_bytes())
-        .map_err(|e| e.to_string())?;
+    write_zip_bytes_entry(
+        &mut zip,
+        MODEL_SETTINGS_CONFIG_ENTRY,
+        model_settings_xml.as_bytes(),
+        options,
+    )?;
+    if objects
+        .iter()
+        .zip(prep.object_modes.iter())
+        .any(|(_, m)| m.extruder_one_based().is_some())
+    {
+        write_zip_bytes_entry(
+            &mut zip,
+            SLIC3R_PE_MODEL_CONFIG_ENTRY,
+            slic3r_model_xml.as_bytes(),
+            options,
+        )?;
+    }
+
+    // 4b. Write cross-slicer filament palette configs (`Metadata/project_settings.config` &
+    //     `Metadata/Slic3r_PE.config`) whenever filament slots are present
+    if !prep.effective_slots.is_empty() {
+        let (project_settings, slic3r_pe_config) =
+            build_slicer_filament_configs(&prep.effective_slots);
+        write_zip_bytes_entry(
+            &mut zip,
+            PROJECT_SETTINGS_CONFIG_ENTRY,
+            project_settings.as_bytes(),
+            options,
+        )?;
+        write_zip_bytes_entry(
+            &mut zip,
+            SLIC3R_PE_CONFIG_ENTRY,
+            slic3r_pe_config.as_bytes(),
+            options,
+        )?;
+    }
+
+    // 5. Embed `/Metadata/manifold2_config.toml` (with synced `effective_slots` if needed)
+    let config_toml = if prep.effective_slots != config.filament_slots {
+        let mut synced_cfg = config.clone();
+        synced_cfg.filament_slots = prep.effective_slots.clone();
+        synced_cfg
+            .to_toml_string()
+            .map_err(|e| format!("Failed to serialize SlicerConfig: {e}"))?
+    } else {
+        config
+            .to_toml_string()
+            .map_err(|e| format!("Failed to serialize SlicerConfig: {e}"))?
+    };
+    write_zip_bytes_entry(&mut zip, MANIFOLD_CONFIG_ENTRY, config_toml.as_bytes(), options)?;
 
     // 6. Export any B-Rep STEP shapes into `/Metadata/cad_<id>.step` and write `manifold2_scene.toml`
     let mut scene_manifest = SavedSceneManifest {
@@ -1779,9 +2411,7 @@ pub fn save_project_to_3mf(
             if ffi::export_object_step_to_path(obj.object_id, &temp_str) {
                 if let Ok(step_bytes) = std::fs::read(&temp_step) {
                     let entry_path = format!("Metadata/cad_{}.step", obj.object_id);
-                    if zip.start_file(&entry_path, options).is_ok()
-                        && zip.write_all(&step_bytes).is_ok()
-                    {
+                    if write_zip_bytes_entry(&mut zip, &entry_path, &step_bytes, options).is_ok() {
                         embedded_step_entry = Some(entry_path);
                     }
                 }
@@ -1802,10 +2432,7 @@ pub fn save_project_to_3mf(
     }
 
     if let Ok(scene_toml) = toml::to_string_pretty(&scene_manifest) {
-        zip.start_file(MANIFOLD_SCENE_ENTRY, options)
-            .map_err(|e| e.to_string())?;
-        zip.write_all(scene_toml.as_bytes())
-            .map_err(|e| e.to_string())?;
+        write_zip_bytes_entry(&mut zip, MANIFOLD_SCENE_ENTRY, scene_toml.as_bytes(), options)?;
     }
 
     zip.finish().map_err(|e| e.to_string())?;
@@ -3186,6 +3813,10 @@ mod tests {
                 indices: vec![0, 2, 1, 0, 1, 3, 0, 3, 2, 1, 2, 3],
                 filament_mode: ObjectFilamentMode::default(),
                 custom_color_srgba: None,
+                triangle_filament_slots: Vec::new(),
+                vertex_filament_slots: Vec::new(),
+                triangle_colors_rgba: Vec::new(),
+                vertex_colors_rgba: Vec::new(),
             },
             ExportableObject {
                 object_id: 2,
@@ -3203,6 +3834,10 @@ mod tests {
                 indices: vec![0, 2, 1, 0, 1, 3, 0, 3, 2, 1, 2, 3],
                 filament_mode: ObjectFilamentMode::OpticalFrontLit,
                 custom_color_srgba: Some([0.2, 0.7, 0.9, 1.0]),
+                triangle_filament_slots: Vec::new(),
+                vertex_filament_slots: Vec::new(),
+                triangle_colors_rgba: Vec::new(),
+                vertex_colors_rgba: Vec::new(),
             },
         ];
         let cfg = SlicerConfig::default();
@@ -3437,5 +4072,279 @@ mod tests {
         assert_eq!(backend_colors, obj.triangle_colors_rgba);
 
         let _ = ffi::remove_cad_object(obj.object_id);
+    }
+
+    fn read_zip_entry_string(archive_path: &Path, entry_name: &str) -> Option<String> {
+        let file = File::open(archive_path).ok()?;
+        let mut zip = ZipArchive::new(file).ok()?;
+        let mut entry = zip.by_name(entry_name).ok()?;
+        let mut out = String::new();
+        entry.read_to_string(&mut out).ok()?;
+        Some(out)
+    }
+
+    fn tetra_test_mesh() -> (Vec<RenderVertex>, Vec<u32>) {
+        let vertices = vec![
+            RenderVertex { x: 0.0, y: 0.0, z: 0.0, nx: 0.0, ny: 0.0, nz: -1.0 },
+            RenderVertex { x: 10.0, y: 0.0, z: 0.0, nx: 0.0, ny: 0.0, nz: -1.0 },
+            RenderVertex { x: 0.0, y: 10.0, z: 0.0, nx: 0.0, ny: 0.0, nz: -1.0 },
+            RenderVertex { x: 0.0, y: 0.0, z: 10.0, nx: 0.0, ny: 0.0, nz: 1.0 },
+        ];
+        let indices = vec![0, 2, 1, 0, 1, 3, 0, 3, 2, 1, 2, 3];
+        (vertices, indices)
+    }
+
+    #[test]
+    fn test_save_and_reload_3mf_preserves_multicolor_paint_and_slots_idempotently() {
+        let pid = std::process::id();
+        let path1 = std::env::temp_dir().join(format!("manifold2_mmu_rt1_{pid}.3mf"));
+        let path2 = std::env::temp_dir().join(format!("manifold2_mmu_rt2_{pid}.3mf"));
+
+        let (vertices, indices) = tetra_test_mesh();
+        let tri_slots = vec![0u8, 1, 2, 3];
+        let vert_slots = compute_vertex_filament_slots_from_triangles(4, &indices, &tri_slots, 0);
+
+        let hexes = ["#25CC0F", "#A958CE", "#112233", "#F5F5F2"];
+        let mut cfg = SlicerConfig::default();
+        cfg.filament_slots = hexes
+            .iter()
+            .enumerate()
+            .map(|(idx, &hex)| {
+                let mut slot = ThreeMfFilamentSlot::default_for_slot(idx, 0);
+                slot.color_hex = hex.to_string();
+                slot.color_srgba =
+                    color_optics::parse_color_encoding_srgba(hex).expect("valid hex");
+                slot
+            })
+            .collect();
+
+        let export1 = vec![ExportableObject {
+            object_id: 1,
+            name: "PaintedTetra".to_string(),
+            has_brep: false,
+            printable: true,
+            plate_index: 0,
+            transform: Transform::IDENTITY,
+            vertices,
+            indices,
+            filament_mode: ObjectFilamentMode::ProjectDefault,
+            custom_color_srgba: None,
+            triangle_filament_slots: tri_slots.clone(),
+            vertex_filament_slots: vert_slots,
+            triangle_colors_rgba: Vec::new(),
+            vertex_colors_rgba: Vec::new(),
+        }];
+
+        save_project_to_3mf(&path1, &["Plate 1".to_string()], &export1, &cfg)
+            .expect("save #1 should succeed");
+
+        let model_xml = read_zip_entry_string(&path1, "3D/3dmodel.model").expect("model xml");
+        assert!(model_xml.contains("<basematerials"));
+        assert!(model_xml.contains("slic3rpe:mmu_segmentation="));
+        assert!(model_xml.contains("paint_color="));
+        assert!(read_zip_entry_string(&path1, PROJECT_SETTINGS_CONFIG_ENTRY).is_some());
+        assert!(read_zip_entry_string(&path1, SLIC3R_PE_CONFIG_ENTRY).is_some());
+        assert!(read_zip_entry_string(&path1, SLIC3R_PE_MODEL_CONFIG_ENTRY).is_some());
+        let model_settings =
+            read_zip_entry_string(&path1, MODEL_SETTINGS_CONFIG_ENTRY).expect("model settings");
+        assert!(model_settings.contains("key=\"extruder\""));
+
+        let mut report1 = LoadedBatchReport::default();
+        load_3mf_archive(&path1, &mut report1);
+        assert!(report1.errors.is_empty(), "errors: {:?}", report1.errors);
+        assert_eq!(report1.filament_slots.len(), 4);
+        for (i, &expected_hex) in hexes.iter().enumerate() {
+            assert_eq!(report1.filament_slots[i].color_hex, expected_hex);
+        }
+        assert_eq!(report1.objects.len(), 1);
+        let loaded1 = &report1.objects[0];
+        assert_eq!(loaded1.triangle_filament_slots, tri_slots);
+        assert_eq!(loaded1.vertex_filament_slots.len(), 4);
+        assert_eq!(ffi::get_object_triangle_filament_slots(loaded1.object_id), tri_slots);
+
+        let cfg2 = report1.restored_config.clone().expect("restored config");
+        let export2 = vec![ExportableObject {
+            object_id: loaded1.object_id,
+            name: loaded1.name.clone(),
+            has_brep: false,
+            printable: loaded1.printable,
+            plate_index: loaded1.plate_index,
+            transform: Transform::IDENTITY,
+            vertices: loaded1.vertices.clone(),
+            indices: loaded1.indices.clone(),
+            filament_mode: loaded1.filament_mode,
+            custom_color_srgba: loaded1.custom_color_srgba,
+            triangle_filament_slots: loaded1.triangle_filament_slots.clone(),
+            vertex_filament_slots: loaded1.vertex_filament_slots.clone(),
+            triangle_colors_rgba: loaded1.triangle_colors_rgba.clone(),
+            vertex_colors_rgba: loaded1.vertex_colors_rgba.clone(),
+        }];
+        save_project_to_3mf(&path2, &["Plate 1".to_string()], &export2, &cfg2)
+            .expect("save #2 should succeed");
+
+        let model_xml2 = read_zip_entry_string(&path2, "3D/3dmodel.model").expect("model xml 2");
+        assert!(model_xml2.contains("<basematerials"));
+        assert!(model_xml2.contains("slic3rpe:mmu_segmentation="));
+        assert!(!model_xml2.contains("<m:colorgroup"));
+
+        let mut report2 = LoadedBatchReport::default();
+        load_3mf_archive(&path2, &mut report2);
+        let _ = std::fs::remove_file(&path1);
+        let _ = std::fs::remove_file(&path2);
+
+        assert!(report2.errors.is_empty(), "errors: {:?}", report2.errors);
+        assert_eq!(report2.filament_slots.len(), 4);
+        for (i, &expected_hex) in hexes.iter().enumerate() {
+            assert_eq!(report2.filament_slots[i].color_hex, expected_hex);
+        }
+        assert_eq!(report2.objects.len(), 1);
+        let loaded2 = &report2.objects[0];
+        assert_eq!(loaded2.triangle_filament_slots, tri_slots);
+        assert_eq!(loaded2.vertex_filament_slots.len(), 4);
+
+        let _ = ffi::remove_cad_object(loaded1.object_id);
+        let _ = ffi::remove_cad_object(loaded2.object_id);
+    }
+
+    #[test]
+    fn test_save_and_reload_3mf_preserves_true_color_colorgroup() {
+        let out_path = std::env::temp_dir().join(format!(
+            "manifold2_colorgroup_rt_{}.3mf",
+            std::process::id()
+        ));
+        let (vertices, indices) = tetra_test_mesh();
+        let tri_colors = vec![
+            color_optics::pack_rgba8([255, 64, 32, 255]),
+            color_optics::pack_rgba8([32, 160, 255, 255]),
+            color_optics::pack_rgba8([0, 174, 239, 255]),
+            color_optics::pack_rgba8([255, 242, 0, 255]),
+        ];
+        let vert_colors = vec![
+            [255, 64, 32, 255],
+            [32, 160, 255, 255],
+            [0, 174, 239, 255],
+            [255, 242, 0, 255],
+        ];
+        // Simulate UV-textured / colorgroup import where triangle_filament_slots holds
+        // quantized slicer slots while vertex_filament_slots remains empty.
+        let quantized_slots = vec![0u8, 1, 1, 2];
+
+        let export = vec![ExportableObject {
+            object_id: 1,
+            name: "TrueColorTetra".to_string(),
+            has_brep: false,
+            printable: true,
+            plate_index: 0,
+            transform: Transform::IDENTITY,
+            vertices,
+            indices,
+            filament_mode: ObjectFilamentMode::ProjectDefault,
+            custom_color_srgba: None,
+            triangle_filament_slots: quantized_slots,
+            vertex_filament_slots: Vec::new(),
+            triangle_colors_rgba: tri_colors.clone(),
+            vertex_colors_rgba: vert_colors,
+        }];
+
+        let cfg = SlicerConfig::default();
+        save_project_to_3mf(&out_path, &["Plate 1".to_string()], &export, &cfg)
+            .expect("true-color save should succeed");
+
+        let model_xml = read_zip_entry_string(&out_path, "3D/3dmodel.model").expect("model xml");
+        assert!(model_xml.contains("<m:colorgroup"));
+        assert!(model_xml.contains("<m:color color=\"#FF4020\"/>"));
+        assert!(!model_xml.contains("slic3rpe:mmu_segmentation="));
+
+        let mut report = LoadedBatchReport::default();
+        load_3mf_archive(&out_path, &mut report);
+        let _ = std::fs::remove_file(&out_path);
+
+        assert!(report.errors.is_empty(), "errors: {:?}", report.errors);
+        assert_eq!(report.objects.len(), 1);
+        let reloaded = &report.objects[0];
+        assert_eq!(reloaded.triangle_colors_rgba, tri_colors);
+        assert_eq!(reloaded.vertex_colors_rgba.len(), 4);
+        assert!(reloaded.vertex_filament_slots.is_empty());
+
+        let _ = ffi::remove_cad_object(reloaded.object_id);
+    }
+
+    #[test]
+    fn test_roundtrip_resave_prusa_multicolor_lizard_preserves_exact_colors() {
+        let sample_path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../Test Objects/kogi3d_colorful_lizard_prusa.3mf");
+        if !sample_path.exists() {
+            return;
+        }
+
+        let mut orig_report = LoadedBatchReport::default();
+        load_3mf_archive(&sample_path, &mut orig_report);
+        assert!(orig_report.errors.is_empty(), "errors: {:?}", orig_report.errors);
+        assert_eq!(orig_report.objects.len(), 1);
+        let orig_obj = &orig_report.objects[0];
+        assert_eq!(orig_obj.triangle_filament_slots.len(), 1_003_422);
+
+        let mut cfg = SlicerConfig::default();
+        cfg.filament_slots = orig_report.filament_slots.clone();
+
+        let export = vec![ExportableObject {
+            object_id: orig_obj.object_id,
+            name: orig_obj.name.clone(),
+            has_brep: orig_obj.has_brep,
+            printable: orig_obj.printable,
+            plate_index: orig_obj.plate_index,
+            transform: Transform::IDENTITY,
+            vertices: orig_obj.vertices.clone(),
+            indices: orig_obj.indices.clone(),
+            filament_mode: orig_obj.filament_mode,
+            custom_color_srgba: orig_obj.custom_color_srgba,
+            triangle_filament_slots: orig_obj.triangle_filament_slots.clone(),
+            vertex_filament_slots: orig_obj.vertex_filament_slots.clone(),
+            triangle_colors_rgba: orig_obj.triangle_colors_rgba.clone(),
+            vertex_colors_rgba: orig_obj.vertex_colors_rgba.clone(),
+        }];
+
+        let resaved_path = std::env::temp_dir().join(format!(
+            "manifold2_lizard_resaved_{}.3mf",
+            std::process::id()
+        ));
+        save_project_to_3mf(&resaved_path, &["Plate 1".to_string()], &export, &cfg)
+            .expect("lizard resave should succeed");
+
+        let model_xml =
+            read_zip_entry_string(&resaved_path, "3D/3dmodel.model").expect("resaved model xml");
+        assert!(model_xml.contains("<basematerials"));
+        assert!(model_xml.contains("slic3rpe:mmu_segmentation="));
+        assert!(model_xml.contains("paint_color="));
+
+        let mut resaved_report = LoadedBatchReport::default();
+        load_3mf_archive(&resaved_path, &mut resaved_report);
+        let _ = std::fs::remove_file(&resaved_path);
+
+        assert!(
+            resaved_report.errors.is_empty(),
+            "resaved errors: {:?}",
+            resaved_report.errors
+        );
+        assert_eq!(resaved_report.filament_slots.len(), 4);
+        assert_eq!(resaved_report.filament_slots[0].color_hex, "#25CC0F");
+        assert_eq!(resaved_report.filament_slots[1].color_hex, "#A958CE");
+        assert_eq!(resaved_report.filament_slots[2].color_hex, "#000000");
+        assert_eq!(resaved_report.filament_slots[3].color_hex, "#F5F5F2");
+
+        assert_eq!(resaved_report.objects.len(), 1);
+        let resaved_obj = &resaved_report.objects[0];
+        assert_eq!(resaved_obj.triangle_filament_slots.len(), 1_003_422);
+        assert_eq!(resaved_obj.vertex_filament_slots.len(), orig_obj.vertex_filament_slots.len());
+        assert_eq!(resaved_obj.triangle_filament_slots, orig_obj.triangle_filament_slots);
+
+        let mut counts = [0usize; 4];
+        for &slot in &resaved_obj.triangle_filament_slots {
+            counts[slot as usize] += 1;
+        }
+        assert_eq!(counts, [80_526, 231_755, 369_889, 321_252]);
+
+        let _ = ffi::remove_cad_object(orig_obj.object_id);
+        let _ = ffi::remove_cad_object(resaved_obj.object_id);
     }
 }
