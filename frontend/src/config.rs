@@ -1666,7 +1666,7 @@ pub enum GcodeDialect {
     Prusa,
     /// RepRapFirmware / Duet (`M572 D... S...`, `M204`, `M486`, `M568`/`M116`, 5-axis RTCP `XYZBC`).
     RepRapFirmware,
-    /// Bambu Lab (X1C, X1E, P1P, P1S, A1, A1 Mini: `M900 K...`, `M204 P... T...`, `M106 P1 S...`, `M620`/`M621` AMS, `.gcode.3mf`).
+    /// Bambu Lab (X1C, X1E, P1P, P1S, A1, A1 Mini: `M900 K...`, `M204 P... T...`, `M106 P1 S...`, `M73`/`M991`, `M620`/`M621` AMS, `.gcode.3mf`).
     BambuLab,
 }
 

@@ -35,6 +35,144 @@ pub fn format_accel_limit_cmd(
     }
 }
 
+/// Returns `true` when `dialect` uses `M73 P<percent> R<remaining_minutes>` commands
+/// to drive on-printer progress bars, remaining-time readouts, and LAN telemetry
+/// (Bambu Lab `mc_percent`/`mc_remaining_time` and Prusa Buddy LCD/PrusaLink).
+#[inline]
+pub const fn dialect_emits_m73_progress(dialect: GcodeDialect) -> bool {
+    matches!(dialect, GcodeDialect::BambuLab | GcodeDialect::Prusa)
+}
+
+/// Converts remaining print seconds into rounded-up whole minutes for `M73 R<min>`.
+#[inline]
+fn remaining_minutes_ceil(remaining_time_s: f64) -> u64 {
+    if !remaining_time_s.is_finite() || remaining_time_s <= 0.0 {
+        0
+    } else {
+        (remaining_time_s / 60.0).ceil() as u64
+    }
+}
+
+/// Formats an `M73 P<percent> R<remaining_minutes>` print progress command.
+#[inline]
+pub fn format_m73_progress_cmd(percent: u32, remaining_time_s: f64) -> String {
+    let pct = percent.min(100);
+    let rem_mins = if pct >= 100 {
+        0
+    } else {
+        remaining_minutes_ceil(remaining_time_s)
+    };
+    format!("M73 P{pct} R{rem_mins}\n")
+}
+
+/// Formats Bambu Lab per-layer progress notifications (`M73 L<1-based>` and `M991 S0 P<0-based>`),
+/// which populate `layer_num` and trigger layer-change telemetry on X1/P1/A1 firmware.
+#[inline]
+pub fn format_bambu_layer_change_cmd(layer_num_1based: usize) -> String {
+    let layer_idx_0based = layer_num_1based.saturating_sub(1);
+    format!("M73 L{layer_num_1based}\nM991 S0 P{layer_idx_0based} ; notify layer change\n")
+}
+
+/// Tracks monotonic `M73 P<pct> R<min>` emission so progress percentage is monotonically
+/// non-decreasing and remaining minutes are monotonically non-increasing across a print.
+struct M73ProgressTracker {
+    enabled: bool,
+    total_time_s: f64,
+    last_pct: u32,
+    last_rem_mins: u64,
+}
+
+impl M73ProgressTracker {
+    fn new(enabled: bool, total_time_s: f64) -> Self {
+        let clamped_total = if total_time_s.is_finite() {
+            total_time_s.max(0.0)
+        } else {
+            0.0
+        };
+        Self {
+            enabled,
+            total_time_s: clamped_total,
+            last_pct: 0,
+            last_rem_mins: remaining_minutes_ceil(clamped_total),
+        }
+    }
+
+    fn emit_start(&self, out: &mut String) {
+        if self.enabled {
+            out.push_str(&format_m73_progress_cmd(0, self.total_time_s));
+        }
+    }
+
+    fn emit_at_elapsed(&mut self, out: &mut String, elapsed_s: f64, emit_on_minute_change: bool) {
+        if !self.enabled || self.total_time_s <= 0.0 {
+            return;
+        }
+        let pct = (((elapsed_s / self.total_time_s) * 100.0)
+            .floor()
+            .clamp(0.0, 99.0) as u32)
+            .max(self.last_pct);
+        let rem_s = (self.total_time_s - elapsed_s).max(0.0);
+        let rem_mins = remaining_minutes_ceil(rem_s).min(self.last_rem_mins);
+        if pct > self.last_pct || (emit_on_minute_change && rem_mins != self.last_rem_mins) {
+            let _ = writeln!(out, "M73 P{pct} R{rem_mins}");
+            self.last_pct = pct;
+            self.last_rem_mins = rem_mins;
+        }
+    }
+
+    fn emit_finish(&self, out: &mut String) {
+        if self.enabled {
+            out.push_str(&format_m73_progress_cmd(100, 0.0));
+        }
+    }
+}
+
+/// Precomputes the non-empty layer count and total planned duration (seconds) across
+/// `planned_layers` so `M73 P<pct> R<min>` and `; total layer number:` can be emitted
+/// in a single forward pass during G-code serialization.
+fn estimate_planned_layers_progress_totals(
+    planned_layers: &[PlannedLayerGcode],
+    initial_tool_id: u32,
+    retract_length_mm: f32,
+    retract_speed_mms: f32,
+    tool_change_time_s: f32,
+) -> (usize, f64) {
+    let mut non_empty_layers = 0usize;
+    let mut total_s = 0.0f64;
+    let mut cur_tool_id = initial_tool_id;
+    let mut active_retract_mm = 0.0f32;
+    let r_speed = retract_speed_mms.max(1.0) as f64;
+    let tc_s = tool_change_time_s.max(0.0) as f64;
+
+    for layer in planned_layers {
+        if layer.segments.is_empty() {
+            continue;
+        }
+        non_empty_layers += 1;
+        for seg in &layer.segments {
+            total_s += seg.duration_s as f64;
+            if seg.retract_before_mm > 1.0e-4 && active_retract_mm <= 1.0e-4 {
+                active_retract_mm = seg.retract_before_mm;
+                total_s += (seg.retract_before_mm as f64) / r_speed;
+            }
+            if seg.tool_id != cur_tool_id {
+                if active_retract_mm <= 1.0e-4 && retract_length_mm > 1.0e-4 {
+                    active_retract_mm = retract_length_mm;
+                    total_s += (retract_length_mm as f64) / r_speed;
+                }
+                cur_tool_id = seg.tool_id;
+                total_s += tc_s;
+            }
+            if seg.kind.is_extruding() && seg.delta_e_mm > 1.0e-6 && active_retract_mm > 1.0e-4 {
+                total_s += (active_retract_mm as f64) / r_speed;
+                active_retract_mm = 0.0;
+            }
+        }
+    }
+
+    (non_empty_layers, total_s)
+}
+
 /// Classification of each planned G-code segment for kinematics, emission, and 3D visualization.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -7122,12 +7260,24 @@ fn plan_and_emit_gcode_core(
         .cloned()
         .unwrap_or_default();
 
+    let (non_empty_layer_count, est_total_time_s) = estimate_planned_layers_progress_totals(
+        &planned_layers,
+        tool_id,
+        gcfg.retract_length_mm,
+        gcfg.retract_speed_mms,
+        gcfg.tool_change_time_s,
+    );
+    let emit_m73 = dialect_emits_m73_progress(gcfg.gcode_dialect);
+
     let total_seg_count: usize = planned_layers.iter().map(|l| l.segments.len()).sum();
     let mut gcode = String::with_capacity((total_seg_count * 44).max(64 * 1024));
     // Moonraker's `metadata.py` (`PrusaSlicer.check_identity`) requires a header comment
     // matching `r"PrusaSlicer\s(.*)\son"` (or `OrcaSlicer\s(.*)\son`) to enable full metadata
     // and embedded PNG thumbnail extraction.
     gcode.push_str("; generated by PrusaSlicer 2.8.0-Manifold2 on 2026-10-20 at 00:00:00 UTC\n");
+    if gcfg.gcode_dialect == GcodeDialect::BambuLab {
+        let _ = writeln!(gcode, "; total layer number: {non_empty_layer_count}");
+    }
     if gcfg.emit_thumbnails && !planned_layers.is_empty() {
         if let Some(cb) = progress_cb {
             cb(0.80, "Rendering G-code 3D preview thumbnails...");
@@ -7185,6 +7335,9 @@ fn plan_and_emit_gcode_core(
         gcode.push('\n');
     }
     gcode.push_str("M83 ; Ensure relative extrusion\n");
+    let mut m73_tracker = M73ProgressTracker::new(emit_m73, est_total_time_s);
+    m73_tracker.emit_start(&mut gcode);
+    let mut emitted_layer_num = 0usize;
     {
         let mut preheat_tool_ids: Vec<u32> = Vec::new();
         for l in &planned_layers {
@@ -7359,6 +7512,11 @@ fn plan_and_emit_gcode_core(
                 layer.layer_index, layer.branch_id, layer.isovalue, layer_max_z, layer_mean_h
             );
         }
+        emitted_layer_num += 1;
+        if gcfg.gcode_dialect == GcodeDialect::BambuLab {
+            gcode.push_str(&format_bambu_layer_change_cmd(emitted_layer_num));
+        }
+        m73_tracker.emit_at_elapsed(&mut gcode, total_time_s_f64, true);
         if gcfg.emit_exclude_object {
             match gcfg.gcode_dialect {
                 GcodeDialect::Klipper => {
@@ -7785,6 +7943,7 @@ fn plan_and_emit_gcode_core(
             }
 
             last_emitted_kind = Some(seg.kind);
+            m73_tracker.emit_at_elapsed(&mut gcode, total_time_s_f64, false);
         }
 
         if gcfg.emit_exclude_object {
@@ -7830,6 +7989,7 @@ fn plan_and_emit_gcode_core(
     if !end_expanded.ends_with('\n') {
         gcode.push('\n');
     }
+    m73_tracker.emit_finish(&mut gcode);
 
     if min_speed > max_speed {
         min_speed = 0.0;
@@ -8296,8 +8456,17 @@ pub fn combine_planned_objects_into_plate_result(
         bbox_max = Vec3::ZERO;
     }
 
+    let combined_non_empty_layers: usize = planned_objects
+        .iter()
+        .map(|(_, p, _)| p.layers.iter().filter(|l| !l.segments.is_empty()).count())
+        .sum();
+    let emit_m73 = dialect_emits_m73_progress(gcfg.gcode_dialect);
+
     let mut out = String::with_capacity(128 * 1024);
     out.push_str("; generated by PrusaSlicer 2.8.0-Manifold2 on 2026-10-20 at 00:00:00 UTC\n");
+    if gcfg.gcode_dialect == GcodeDialect::BambuLab {
+        let _ = writeln!(out, "; total layer number: {combined_non_empty_layers}");
+    }
     if gcfg.emit_thumbnails && !all_layers_for_thumb.is_empty() {
         out.push_str(&render_toolpath_preview_thumbnails(
             &all_layers_for_thumb,
@@ -8351,6 +8520,10 @@ pub fn combine_planned_objects_into_plate_result(
         out.push('\n');
     }
     out.push_str("M83 ; Ensure relative extrusion\n");
+    let mut combined_elapsed_s = 0.0f64;
+    let mut combined_layer_num = 0usize;
+    let mut m73_tracker = M73ProgressTracker::new(emit_m73, total_time_s.max(0.0) as f64);
+    m73_tracker.emit_start(&mut out);
 
     for (idx, (obj_name, p, _)) in planned_objects.iter().enumerate() {
         out.push_str(&format!("\n; === OBJECT {}: {} ===\n", idx + 1, obj_name));
@@ -8369,8 +8542,43 @@ pub fn combine_planned_objects_into_plate_result(
                 .or_else(|| body_slice.find("\n; --- Manifold2 5-Axis RRF (XYZ + BC) Print End ---"))
                 .or_else(|| body_slice.find("\n; --- Moonraker / PrusaSlicer Metadata Footer ---"))
                 .unwrap_or(body_slice.len());
-            out.push_str(&body_slice[..end_pos]);
-            out.push('\n');
+            if emit_m73 {
+                let obj_layer_durations: Vec<f64> = p
+                    .layers
+                    .iter()
+                    .filter(|l| !l.segments.is_empty())
+                    .map(|l| l.segments.iter().map(|s| s.duration_s as f64).sum::<f64>())
+                    .collect();
+                let obj_raw_sum: f64 = obj_layer_durations.iter().sum();
+                let obj_time_scale = if obj_raw_sum > 0.0 {
+                    (p.total_time_s.max(0.0) as f64) / obj_raw_sum
+                } else {
+                    1.0
+                };
+                let mut obj_layer_cursor = 0usize;
+                for line in body_slice[..end_pos].lines() {
+                    let trimmed = line.trim_start();
+                    if trimmed.starts_with("M73 ") || trimmed.starts_with("M991 ") {
+                        continue;
+                    }
+                    out.push_str(line);
+                    out.push('\n');
+                    if trimmed.starts_with(";HEIGHT:") {
+                        combined_layer_num += 1;
+                        if gcfg.gcode_dialect == GcodeDialect::BambuLab {
+                            out.push_str(&format_bambu_layer_change_cmd(combined_layer_num));
+                        }
+                        m73_tracker.emit_at_elapsed(&mut out, combined_elapsed_s, true);
+                        if let Some(&dur) = obj_layer_durations.get(obj_layer_cursor) {
+                            combined_elapsed_s += dur * obj_time_scale;
+                        }
+                        obj_layer_cursor += 1;
+                    }
+                }
+            } else {
+                out.push_str(&body_slice[..end_pos]);
+                out.push('\n');
+            }
         }
     }
 
@@ -8389,6 +8597,7 @@ pub fn combine_planned_objects_into_plate_result(
     if !end_expanded.ends_with('\n') {
         out.push('\n');
     }
+    m73_tracker.emit_finish(&mut out);
 
     let footer_filament_type = if used_types.is_empty() {
         active_tool_gcfg.filament_type
@@ -10959,5 +11168,150 @@ mod tests {
             .all(|s| (s.sdf_mm + 2.0).abs() < 1.0e-5);
         assert!(a_ok, "ObjA segments should receive oid=1 SDF values");
         assert!(b_ok, "ObjB segments should receive oid=2 SDF values");
+    }
+
+    #[test]
+    fn test_m73_progress_and_bambu_layer_notifications_by_dialect() {
+        let make_box_layers = |count: usize| -> ObjectToolpathsResult {
+            let layers: Vec<LayerToolpaths> = (0..count)
+                .map(|i| {
+                    let z = 0.20 * ((i + 1) as f32);
+                    LayerToolpaths {
+                        layer_index: i as u32,
+                        branch_id: 0,
+                        isovalue: z,
+                        paths: vec![ExtrusionPath {
+                            feature_kind: 0,
+                            wall_index: 0,
+                            is_closed: true,
+                            filament_slot: 0,
+                            total_length_mm: 80.0,
+                            mean_width_mm: 0.40,
+                            points: vec![
+                                make_pt(-10.0, -10.0, z, 0.40, 0.20),
+                                make_pt(10.0, -10.0, z, 0.40, 0.20),
+                                make_pt(10.0, 10.0, z, 0.40, 0.20),
+                                make_pt(-10.0, 10.0, z, 0.40, 0.20),
+                                make_pt(-10.0, -10.0, z, 0.40, 0.20),
+                            ],
+                        }],
+                    }
+                })
+                .collect();
+            ObjectToolpathsResult {
+                valid: true,
+                total_path_count: count as u32,
+                outer_wall_count: count as u32,
+                inner_wall_count: 0,
+                solid_infill_count: 0,
+                sparse_infill_count: 0,
+                bridge_count: 0,
+                wave_overhang_count: 0,
+                support_count: 0,
+                support_interface_count: 0,
+                layers,
+            }
+        };
+
+        let parse_m73_pr = |text: &str| -> Vec<(u32, u64)> {
+            text.lines()
+                .filter_map(|line| {
+                    let rest = line.strip_prefix("M73 P")?;
+                    let mut parts = rest.split_whitespace();
+                    let pct = parts.next()?.parse::<u32>().ok()?;
+                    let rem = parts.next()?.strip_prefix('R')?.parse::<u64>().ok()?;
+                    Some((pct, rem))
+                })
+                .collect()
+        };
+
+        let raw = make_box_layers(3);
+
+        // 1. Bambu Lab dialect emits `; total layer number:`, `M73 P... R...`, `M73 L...`, and `M991 S0 P...`
+        let mut bambu_cfg = SlicerConfig::default();
+        bambu_cfg.gcode.gcode_dialect = GcodeDialect::BambuLab;
+        let bambu_res =
+            plan_and_emit_gcode_for_object("BambuPart", 1, &raw, Transform::IDENTITY, &bambu_cfg);
+        let bg = &bambu_res.gcode_text;
+        assert!(
+            bg.contains("; total layer number: 3\n"),
+            "Expected Bambu header total layer count"
+        );
+        assert!(bg.contains("M73 P0 R"), "Expected initial M73 P0 progress");
+        assert!(bg.contains("M73 L1\nM991 S0 P0 ; notify layer change\n"));
+        assert!(bg.contains("M73 L2\nM991 S0 P1 ; notify layer change\n"));
+        assert!(bg.contains("M73 L3\nM991 S0 P2 ; notify layer change\n"));
+        assert!(bg.contains("M73 P100 R0\n"), "Expected final M73 P100 R0");
+
+        // Percentages must be monotonically non-decreasing (0..=100) and remaining minutes non-increasing
+        let pr = parse_m73_pr(bg);
+        assert_eq!(pr.first().map(|&(p, _)| p), Some(0));
+        assert_eq!(pr.last().copied(), Some((100, 0)));
+        assert!(
+            pr.windows(2).all(|w| w[0].0 <= w[1].0 && w[0].1 >= w[1].1),
+            "Expected monotonic M73 P/R sequence, got {pr:?}"
+        );
+
+        // 2. Prusa dialect emits M73 P... R... without Bambu-specific M73 L / M991
+        let mut prusa_cfg = SlicerConfig::default();
+        prusa_cfg.gcode.gcode_dialect = GcodeDialect::Prusa;
+        let prusa_res =
+            plan_and_emit_gcode_for_object("PrusaPart", 1, &raw, Transform::IDENTITY, &prusa_cfg);
+        let pg = &prusa_res.gcode_text;
+        assert!(pg.contains("M73 P0 R"));
+        assert!(pg.contains("M73 P100 R0\n"));
+        assert!(!pg.contains("M73 L"));
+        assert!(!pg.contains("M991"));
+        assert!(!pg.contains("; total layer number:"));
+
+        // 3. Klipper and RepRapFirmware dialects omit M73/M991
+        for (label, dialect) in [
+            ("KlipperPart", GcodeDialect::Klipper),
+            ("RrfPart", GcodeDialect::RepRapFirmware),
+        ] {
+            let mut other_cfg = SlicerConfig::default();
+            other_cfg.gcode.gcode_dialect = dialect;
+            let res =
+                plan_and_emit_gcode_for_object(label, 1, &raw, Transform::IDENTITY, &other_cfg);
+            assert!(!res.gcode_text.contains("M73 "));
+            assert!(!res.gcode_text.contains("M991 "));
+        }
+
+        // 4. Combined sequential plate rewrites per-object Bambu M73/M991 monotonically across objects
+        let raw_two = make_box_layers(2);
+        let p_a = plan_and_emit_gcode_for_object(
+            "PartA",
+            1,
+            &raw_two,
+            Transform::from_xyz(-30.0, 0.0, 0.0),
+            &bambu_cfg,
+        );
+        let p_b = plan_and_emit_gcode_for_object(
+            "PartB",
+            2,
+            &raw_two,
+            Transform::from_xyz(30.0, 0.0, 0.0),
+            &bambu_cfg,
+        );
+        let combined = combine_planned_objects_into_plate_result(
+            &[
+                ("PartA".to_string(), p_a, Transform::from_xyz(-30.0, 0.0, 0.0)),
+                ("PartB".to_string(), p_b, Transform::from_xyz(30.0, 0.0, 0.0)),
+            ],
+            &bambu_cfg,
+        );
+        let cg = &combined.gcode_text;
+        assert!(cg.contains("; total layer number: 4\n"));
+        assert!(cg.contains("M73 L1\nM991 S0 P0 ; notify layer change\n"));
+        assert!(cg.contains("M73 L4\nM991 S0 P3 ; notify layer change\n"));
+        let combined_pr = parse_m73_pr(cg);
+        assert_eq!(combined_pr.first().map(|&(p, _)| p), Some(0));
+        assert_eq!(combined_pr.last().copied(), Some((100, 0)));
+        assert!(
+            combined_pr
+                .windows(2)
+                .all(|w| w[0].0 <= w[1].0 && w[0].1 >= w[1].1),
+            "Expected monotonic combined M73 P/R sequence, got {combined_pr:?}"
+        );
     }
 }
