@@ -1747,6 +1747,445 @@ impl FiveAxisKinematicsMode {
     }
 }
 
+/// Angular rate / kinematic limit model for 5-axis tilting-bed machines (`FiveAxisTiltingBedAB`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BedTiltRateModel {
+    /// Simple constant angular rate & acceleration limits (`max_a/b_speed_deg_s`, `a/b_accel_deg_s2`).
+    #[default]
+    DirectAngular,
+    /// Three-leadscrew Maxwell coupling (3 bed-pinned spherical joints sliding on radial linear
+    /// rails toward the bed center). Derives position- & tilt-dependent angular rate/acceleration
+    /// caps from per-screw `v_z` / `a_z` limits and checks bearing cone, rail stroke, and Z stroke.
+    ThreePointMaxwell,
+}
+
+impl BedTiltRateModel {
+    pub const ALL: [Self; 2] = [Self::DirectAngular, Self::ThreePointMaxwell];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::DirectAngular => "Direct Angular (°/s & °/s²)",
+            Self::ThreePointMaxwell => "3-Point Maxwell (Z-Actuator Derived)",
+        }
+    }
+}
+
+/// Physical geometry and actuator limits of a 3-point Maxwell tilting bed coupling
+/// (e.g., Voron Trident 5-axis mod with 3 spherical joints pinned to the bed underside
+/// riding on horizontal MGN9 radial linear rails carried by the 3 Z leadscrews).
+///
+/// All XY coordinates are expressed in bed-centered coordinates `(0, 0)` at flat home (`A=0, B=0`),
+/// with `+X` right, `+Y` rear, and `+Z` up.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MaxwellCouplingConfig {
+    /// Bed-centered XY positions `(mm)` of the 3 bed-pinned spherical joints `[FL, FR, Rear]`.
+    pub pivot_xy_mm: [[f32; 2]; 3],
+    /// Bed-centered XY positions `(mm)` of the 3 fixed vertical Z leadscrews `[FL, FR, Rear]`.
+    pub leadscrew_xy_mm: [[f32; 2]; 3],
+    /// Minimum usable carriage-center distance `(mm)` along each rail from its leadscrew `[FL, FR, Rear]`.
+    pub rail_stroke_min_mm: [f32; 3],
+    /// Maximum usable carriage-center distance `(mm)` along each rail from its leadscrew `[FL, FR, Rear]`.
+    pub rail_stroke_max_mm: [f32; 3],
+    /// Vertical distance `(mm)` from the printable bed top surface (`z = 0`) down to the spherical joint ball plane.
+    pub pivot_z_offset_mm: f32,
+    /// Maximum spherical bearing compound tilt cone angle `(deg)` (e.g., `24.0°` for Igus `ECLM-12-06-HD`).
+    pub max_bearing_tilt_deg: f32,
+    /// Maximum upward Z-actuator travel `(mm)` above flat `Z = 0` home.
+    pub z_actuator_up_max_mm: f32,
+    /// Maximum downward Z-actuator travel `(mm)` below flat `Z = 0` home (`> 0`).
+    pub z_actuator_down_max_mm: f32,
+    /// Maximum linear speed `(mm/s)` of each Z actuator leadscrew.
+    pub max_z_speed_mms: f32,
+    /// Maximum linear acceleration `(mm/s²)` of each Z actuator leadscrew.
+    pub max_z_accel_mms2: f32,
+    /// Maximum instantaneous Z-actuator velocity jump `(mm/s)` permitted at segment junctions in lookahead.
+    pub z_junction_scv_mms: f32,
+}
+
+impl Default for MaxwellCouplingConfig {
+    fn default() -> Self {
+        Self::voron_trident_300()
+    }
+}
+
+/// Solved 3-point Maxwell bed pose and limit checks at a single `(p_bed, A, B)` point.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MaxwellPoseSolution {
+    /// Relative Z actuator displacements `(mm)` `[FL, FR, Rear]` from flat `Z = 0` home.
+    pub actuator_z_mm: [f32; 3],
+    /// Radial carriage-center positions `(mm)` measured from each leadscrew along its rail.
+    pub rail_pos_mm: [f32; 3],
+    /// Minimum remaining travel margin `(mm)` to any rail end-stop (`< 0` means out of rail range).
+    pub min_rail_margin_mm: f32,
+    /// Compound bed tilt angle `(deg)` (`acos(n_z)`).
+    pub compound_tilt_deg: f32,
+    /// Compensating XY bed shift `(mm)` induced by the radial Maxwell constraints.
+    pub bed_xy_shift_mm: [f32; 2],
+    /// Parasitic bed Z-yaw rotation `(deg)` induced by compound tilt on 3 radial rails.
+    pub bed_yaw_deg: f32,
+    pub bearing_ok: bool,
+    pub rails_ok: bool,
+    pub z_stroke_ok: bool,
+}
+
+impl MaxwellPoseSolution {
+    #[inline]
+    pub const fn all_limits_ok(&self) -> bool {
+        self.bearing_ok && self.rails_ok && self.z_stroke_ok
+    }
+}
+
+/// Clamping indicators returned when bounding `(A, B)` to Maxwell hardware limits.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MaxwellClampFlags {
+    pub bearing_clamped: bool,
+    pub rail_clamped: bool,
+    pub z_stroke_clamped: bool,
+    pub z_stroke_unreachable: bool,
+}
+
+/// Derived bed-tilt angular rate summary (`deg/s`) across flat bed center and outer corners.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MaxwellDerivedRateSummary {
+    pub center_min_deg_s: f32,
+    pub center_max_deg_s: f32,
+    pub corner_min_deg_s: f32,
+    pub corner_max_deg_s: f32,
+    pub pure_pitch_center_deg_s: f32,
+    pub pure_roll_center_deg_s: f32,
+}
+
+impl MaxwellCouplingConfig {
+    /// Standard Voron Trident 250 (`W = 370`, `254 × 254 mm` MIC6 bed, `100 mm MGN9` rails, `Igus ECLM-12-06-HD`).
+    pub fn voron_trident_250() -> Self {
+        Self::trident_with_dims(370.0, 254.0, 204.75)
+    }
+
+    /// Standard Voron Trident 300 (`W = 420`, `305 × 305 mm` MIC6 bed, `100 mm MGN9` rails, `Igus ECLM-12-06-HD`).
+    pub fn voron_trident_300() -> Self {
+        Self::trident_with_dims(420.0, 305.0, 204.75)
+    }
+
+    /// Standard Voron Trident 350 (`W = 470`, `355 × 355 mm` MIC6 bed, `100 mm MGN9` rails, `Igus ECLM-12-06-HD`).
+    pub fn voron_trident_350(tall_z: bool) -> Self {
+        Self::trident_with_dims(470.0, 355.0, if tall_z { 254.75 } else { 204.75 })
+    }
+
+    fn trident_with_dims(frame_w_mm: f32, bed_span_mm: f32, z_down_max_mm: f32) -> Self {
+        // Frame: X in [-W/2, W/2], Y in [0, W]; bed Y_front = 18.8, center Y = 18.8 + B/2.
+        let half_b = 0.5 * bed_span_mm;
+        let half_w = 0.5 * frame_w_mm;
+        let y_center = 18.8 + half_b;
+        let piv_front_y = (18.8 + 42.0) - y_center;
+        let piv_rear_y = (18.8 + bed_span_mm - 7.0) - y_center;
+        let piv_front_x = half_b - 7.0;
+        let ls_front_y = 26.0 - y_center;
+        let ls_rear_y = (frame_w_mm - 22.0) - y_center;
+        let ls_front_x = half_w - 22.0;
+        Self {
+            pivot_xy_mm: [
+                [-piv_front_x, piv_front_y],
+                [piv_front_x, piv_front_y],
+                [0.0, piv_rear_y],
+            ],
+            leadscrew_xy_mm: [
+                [-ls_front_x, ls_front_y],
+                [ls_front_x, ls_front_y],
+                [0.0, ls_rear_y],
+            ],
+            // 100 mm MGN9 rail + 39.9 mm MGN9H carriage -> 60.1 mm usable carriage-center window;
+            // Rear rail shifted +10 mm inward from leadscrew.
+            rail_stroke_min_mm: [28.0, 28.0, 56.0],
+            rail_stroke_max_mm: [88.0, 88.0, 116.0],
+            pivot_z_offset_mm: 25.85,
+            max_bearing_tilt_deg: 24.0,
+            z_actuator_up_max_mm: 54.55,
+            z_actuator_down_max_mm: z_down_max_mm,
+            max_z_speed_mms: 50.0,
+            max_z_accel_mms2: 500.0,
+            z_junction_scv_mms: 2.0,
+        }
+    }
+
+    pub fn sanitize(&mut self) {
+        self.pivot_z_offset_mm = self.pivot_z_offset_mm.clamp(0.0, 200.0);
+        self.max_bearing_tilt_deg = self.max_bearing_tilt_deg.clamp(1.0, 60.0);
+        self.z_actuator_up_max_mm = self.z_actuator_up_max_mm.clamp(0.0, 500.0);
+        self.z_actuator_down_max_mm = self.z_actuator_down_max_mm.clamp(5.0, 1000.0);
+        self.max_z_speed_mms = self.max_z_speed_mms.clamp(1.0, 500.0);
+        self.max_z_accel_mms2 = self.max_z_accel_mms2.clamp(10.0, 10000.0);
+        self.z_junction_scv_mms = self.z_junction_scv_mms.clamp(0.05, 50.0);
+        for i in 0..3 {
+            self.rail_stroke_min_mm[i] = self.rail_stroke_min_mm[i].clamp(0.0, 500.0);
+            self.rail_stroke_max_mm[i] = self.rail_stroke_max_mm[i].clamp(0.0, 500.0);
+            if self.rail_stroke_max_mm[i] < self.rail_stroke_min_mm[i] {
+                std::mem::swap(&mut self.rail_stroke_min_mm[i], &mut self.rail_stroke_max_mm[i]);
+            }
+        }
+    }
+
+    /// Closed-form vertical Z actuator positions `[FL, FR, Rear]` (`mm` relative to flat `Z = 0` home)
+    /// when holding nozzle contact at `p_bed` with unit nozzle axis `nozzle_axis_bed` (`R_bed^T * Z`).
+    ///
+    /// Because the 3rd row of `R_bed = R_y(ry) * R_x(rx)` equals `nozzle_axis_bed` and the planar
+    /// Maxwell shift/yaw `(tx, ty, gamma)` leaves world `Z` invariant, this exact `O(1)` identity holds
+    /// across arbitrary compound tilts.
+    #[inline]
+    pub fn actuator_z_mm_for_nozzle_axis(&self, p_bed: Vec3, nozzle_axis_bed: Vec3) -> [f32; 3] {
+        let n = nozzle_axis_bed.try_normalize().unwrap_or(Vec3::Z);
+        let d = self.pivot_z_offset_mm;
+        let dz_local = -d - p_bed.z;
+        let mut out = [0.0f32; 3];
+        for i in 0..3 {
+            let dx = self.pivot_xy_mm[i][0] - p_bed.x;
+            let dy = self.pivot_xy_mm[i][1] - p_bed.y;
+            out[i] = d + n.x * dx + n.y * dy + n.z * dz_local;
+        }
+        out
+    }
+
+    /// Solves the complete 3-point Maxwell coupling kinematics at `(p_bed, rx_deg, ry_deg)`,
+    /// including exact Z actuator positions, horizontal radial rail carriage positions (solving
+    /// compensating XY shift and parasitic yaw via Newton-Raphson), and hardware limit flags.
+    pub fn solve_pose(&self, p_bed: Vec3, rx_deg: f32, ry_deg: f32) -> MaxwellPoseSolution {
+        let rx = (rx_deg as f64).to_radians();
+        let ry = (ry_deg as f64).to_radians();
+        let (sx, cx_r) = rx.sin_cos();
+        let (sy, cy_r) = ry.sin_cos();
+
+        // R0 = Ry(ry) * Rx(rx)
+        let r0 = [
+            [cy_r, sy * sx, sy * cx_r],
+            [0.0, cx_r, -sx],
+            [-sy, cy_r * sx, cy_r * cx_r],
+        ];
+        let nozzle_axis = Vec3::new(-sy as f32, (sx * cy_r) as f32, (cx_r * cy_r) as f32);
+        let compound_tilt_deg = (cx_r * cy_r).clamp(-1.0, 1.0).acos().to_degrees() as f32;
+        let actuator_z_mm = self.actuator_z_mm_for_nozzle_axis(p_bed, nozzle_axis);
+
+        let mut u = [[0.0f64; 2]; 3];
+        let mut p = [[0.0f64; 2]; 3];
+        for i in 0..3 {
+            let dx = (self.pivot_xy_mm[i][0] - self.leadscrew_xy_mm[i][0]) as f64;
+            let dy = (self.pivot_xy_mm[i][1] - self.leadscrew_xy_mm[i][1]) as f64;
+            let len = dx.hypot(dy).max(1.0e-6);
+            u[i] = [dx / len, dy / len];
+            p[i] = [-u[i][1], u[i][0]];
+        }
+
+        // Intersection of rail 0 and rail 1 normals defines the Maxwell kinematic center.
+        let det_c = p[0][0] * p[1][1] - p[0][1] * p[1][0];
+        let (mcx, mcy) = if det_c.abs() > 1.0e-6 {
+            let rhs0 =
+                p[0][0] * (self.leadscrew_xy_mm[0][0] as f64) + p[0][1] * (self.leadscrew_xy_mm[0][1] as f64);
+            let rhs1 =
+                p[1][0] * (self.leadscrew_xy_mm[1][0] as f64) + p[1][1] * (self.leadscrew_xy_mm[1][1] as f64);
+            (
+                (rhs0 * p[1][1] - p[0][1] * rhs1) / det_c,
+                (p[0][0] * rhs1 - rhs0 * p[1][0]) / det_c,
+            )
+        } else {
+            (
+                (self.pivot_xy_mm[0][0] + self.pivot_xy_mm[1][0] + self.pivot_xy_mm[2][0]) as f64
+                    / 3.0,
+                (self.pivot_xy_mm[0][1] + self.pivot_xy_mm[1][1] + self.pivot_xy_mm[2][1]) as f64
+                    / 3.0,
+            )
+        };
+
+        let mut p0_rot = [[0.0f64; 2]; 3];
+        for i in 0..3 {
+            let rx_p = self.pivot_xy_mm[i][0] as f64 - mcx;
+            let ry_p = self.pivot_xy_mm[i][1] as f64 - mcy;
+            p0_rot[i] = [
+                r0[0][0] * rx_p + r0[0][1] * ry_p,
+                r0[1][0] * rx_p + r0[1][1] * ry_p,
+            ];
+        }
+
+        let mut tx = 0.0f64;
+        let mut ty = 0.0f64;
+        let mut yaw = 0.0f64;
+        for _ in 0..12 {
+            let (syaw, cyaw) = yaw.sin_cos();
+            let mut a = [[0.0f64; 4]; 3];
+            let mut max_err = 0.0f64;
+            for i in 0..3 {
+                let qx = cyaw * p0_rot[i][0] - syaw * p0_rot[i][1];
+                let qy = syaw * p0_rot[i][0] + cyaw * p0_rot[i][1];
+                let wx = mcx + qx + tx;
+                let wy = mcy + qy + ty;
+                let f = (wx - self.leadscrew_xy_mm[i][0] as f64) * p[i][0]
+                    + (wy - self.leadscrew_xy_mm[i][1] as f64) * p[i][1];
+                max_err = max_err.max(f.abs());
+                a[i][0] = p[i][0];
+                a[i][1] = p[i][1];
+                a[i][2] = -qy * p[i][0] + qx * p[i][1];
+                a[i][3] = -f;
+            }
+            if max_err < 1.0e-10 {
+                break;
+            }
+            // Gaussian elimination with partial pivoting
+            let mut singular = false;
+            for col in 0..3 {
+                let mut best_row = col;
+                let mut best_val = a[col][col].abs();
+                for row in (col + 1)..3 {
+                    if a[row][col].abs() > best_val {
+                        best_val = a[row][col].abs();
+                        best_row = row;
+                    }
+                }
+                if best_val < 1.0e-12 {
+                    singular = true;
+                    break;
+                }
+                if best_row != col {
+                    a.swap(col, best_row);
+                }
+                let piv = a[col][col];
+                for row in (col + 1)..3 {
+                    let fac = a[row][col] / piv;
+                    for c in col..4 {
+                        a[row][c] -= fac * a[col][c];
+                    }
+                }
+            }
+            if singular {
+                break;
+            }
+            let mut delta = [0.0f64; 3];
+            for r in (0..3).rev() {
+                let mut rhs = a[r][3];
+                for c in (r + 1)..3 {
+                    rhs -= a[r][c] * delta[c];
+                }
+                delta[r] = rhs / a[r][r];
+            }
+            tx += delta[0];
+            ty += delta[1];
+            yaw += delta[2];
+        }
+
+        let (syaw, cyaw) = yaw.sin_cos();
+        let mut rail_pos_mm = [0.0f32; 3];
+        let mut min_rail_margin_mm = f32::INFINITY;
+        for i in 0..3 {
+            let qx = cyaw * p0_rot[i][0] - syaw * p0_rot[i][1];
+            let qy = syaw * p0_rot[i][0] + cyaw * p0_rot[i][1];
+            let wx = mcx + qx + tx;
+            let wy = mcy + qy + ty;
+            let s = ((wx - self.leadscrew_xy_mm[i][0] as f64) * u[i][0]
+                + (wy - self.leadscrew_xy_mm[i][1] as f64) * u[i][1]) as f32;
+            rail_pos_mm[i] = s;
+            let m = (s - self.rail_stroke_min_mm[i]).min(self.rail_stroke_max_mm[i] - s);
+            min_rail_margin_mm = min_rail_margin_mm.min(m);
+        }
+
+        let bearing_ok = compound_tilt_deg <= self.max_bearing_tilt_deg + 1.0e-3;
+        let rails_ok = min_rail_margin_mm >= -1.0e-3;
+        let z_stroke_ok = actuator_z_mm.iter().all(|&z| {
+            z >= -self.z_actuator_down_max_mm - 1.0e-3 && z <= self.z_actuator_up_max_mm + 1.0e-3
+        });
+
+        MaxwellPoseSolution {
+            actuator_z_mm,
+            rail_pos_mm,
+            min_rail_margin_mm,
+            compound_tilt_deg,
+            bed_xy_shift_mm: [tx as f32, ty as f32],
+            bed_yaw_deg: yaw.to_degrees() as f32,
+            bearing_ok,
+            rails_ok,
+            z_stroke_ok,
+        }
+    }
+
+    /// Evaluates the instantaneous maximum tilt angular rate (`deg/s`) at nozzle position `p_bed`
+    /// and tilt `(rx_deg, ry_deg)` when rotating the bed normal around horizontal axis `azimuth_rad`
+    /// (`0` = pitch around `+X`, `pi/2` = roll around `+Y`), constrained by `max_z_speed_mms`.
+    pub fn derived_angular_rate_at(
+        &self,
+        p_bed: Vec3,
+        rx_deg: f32,
+        ry_deg: f32,
+        azimuth_rad: f32,
+    ) -> f32 {
+        let rx = rx_deg.to_radians();
+        let ry = ry_deg.to_radians();
+        let n0 = Vec3::new(-ry.sin(), rx.sin() * ry.cos(), rx.cos() * ry.cos())
+            .try_normalize()
+            .unwrap_or(Vec3::Z);
+        let axis = Vec3::new(azimuth_rad.cos(), azimuth_rad.sin(), 0.0)
+            .try_normalize()
+            .unwrap_or(Vec3::X);
+        let dtheta_deg = 0.01f32;
+        let dtheta_rad = dtheta_deg.to_radians();
+        let n1 = (Quat::from_axis_angle(axis, dtheta_rad) * n0)
+            .try_normalize()
+            .unwrap_or(Vec3::Z);
+        let z0 = self.actuator_z_mm_for_nozzle_axis(p_bed, n0);
+        let z1 = self.actuator_z_mm_for_nozzle_axis(p_bed, n1);
+        let max_dz = (0..3)
+            .map(|i| (z1[i] - z0[i]).abs())
+            .fold(0.0f32, f32::max);
+        if max_dz <= 1.0e-8 {
+            720.0
+        } else {
+            (dtheta_deg * self.max_z_speed_mms.max(1.0) / max_dz).min(720.0)
+        }
+    }
+
+    /// Computes flat `0°` derived angular rates (`deg/s`) at bed center and at the 4 bed corners
+    /// across all `360°` tilt directions (`bed_width_x`, `bed_depth_y` in mm).
+    pub fn derived_angular_rate_summary(
+        &self,
+        bed_width_x: f32,
+        bed_depth_y: f32,
+    ) -> MaxwellDerivedRateSummary {
+        let hx = 0.5 * bed_width_x.max(10.0);
+        let hy = 0.5 * bed_depth_y.max(10.0);
+        let mut center_min = f32::INFINITY;
+        let mut center_max = 0.0f32;
+        let mut corner_min = f32::INFINITY;
+        let mut corner_max = 0.0f32;
+        let corners = [
+            Vec3::new(-hx, -hy, 0.0),
+            Vec3::new(hx, -hy, 0.0),
+            Vec3::new(-hx, hy, 0.0),
+            Vec3::new(hx, hy, 0.0),
+        ];
+
+        for deg_idx in 0..36 {
+            let az = ((deg_idx as f32) * 10.0).to_radians();
+            let rc = self.derived_angular_rate_at(Vec3::ZERO, 0.0, 0.0, az);
+            center_min = center_min.min(rc);
+            center_max = center_max.max(rc);
+            for &c in &corners {
+                let r_corner = self.derived_angular_rate_at(c, 0.0, 0.0, az);
+                corner_min = corner_min.min(r_corner);
+                corner_max = corner_max.max(r_corner);
+            }
+        }
+
+        MaxwellDerivedRateSummary {
+            center_min_deg_s: center_min,
+            center_max_deg_s: center_max,
+            corner_min_deg_s: corner_min,
+            corner_max_deg_s: corner_max,
+            pure_pitch_center_deg_s: self.derived_angular_rate_at(Vec3::ZERO, 0.0, 0.0, 0.0),
+            pure_roll_center_deg_s: self.derived_angular_rate_at(
+                Vec3::ZERO,
+                0.0,
+                0.0,
+                std::f32::consts::FRAC_PI_2,
+            ),
+        }
+    }
+}
+
 /// Multi-axis machine kinematics state in bed coordinates (6-axis robot arm nozzle
 /// orientation & 5-axis tilting build plate gravity orientation).
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1801,6 +2240,10 @@ pub struct MachineKinematicsConfig {
     /// Whether the physical rotary axes tilt the build plate relative to world gravity,
     /// dynamically rotating `gravity_direction_bed` with `(A, B)` or `(B, C)` per AGENTS.md Rule 2.
     pub bed_tilts_with_b: bool,
+    /// Tilt angular rate/acceleration model for `FiveAxisTiltingBedAB` (`DirectAngular` vs `ThreePointMaxwell`).
+    pub bed_tilt_rate_model: BedTiltRateModel,
+    /// Three-point Maxwell bed-tilt coupling geometry & linear Z-actuator limits.
+    pub maxwell_coupling: MaxwellCouplingConfig,
     /// Emit `G93` inverse-time feedrates (`F = 60 / dt_sec`) on synchronized 5-axis moves
     /// instead of `G94` units-per-minute feedrates.
     pub use_inverse_time_feedrate_g93: bool,
@@ -1834,6 +2277,8 @@ impl Default for MachineKinematicsConfig {
             c_accel_deg_s2: 600.0,
             orientation_smoothing_window_mm: 2.5,
             bed_tilts_with_b: true,
+            bed_tilt_rate_model: BedTiltRateModel::DirectAngular,
+            maxwell_coupling: MaxwellCouplingConfig::default(),
             use_inverse_time_feedrate_g93: false,
             show_nozzle_clearance_gizmo: false,
         }
@@ -1871,6 +2316,71 @@ impl MachineKinematicsConfig {
         self.c_accel_deg_s2 = self.c_accel_deg_s2.clamp(10.0, 40000.0);
         self.orientation_smoothing_window_mm =
             self.orientation_smoothing_window_mm.clamp(0.0, 25.0);
+        self.maxwell_coupling.sanitize();
+    }
+
+    /// Returns `true` when 5-axis A/B bed tilting with the 3-point Maxwell coupling model is active.
+    #[inline]
+    pub fn is_maxwell_bed_active(&self) -> bool {
+        self.kinematics_mode == FiveAxisKinematicsMode::FiveAxisTiltingBedAB
+            && self.bed_tilt_rate_model == BedTiltRateModel::ThreePointMaxwell
+    }
+
+    /// Solves the 3-point Maxwell coupling pose at `(p_bed, a_deg, b_deg)`, applying `invert_a`/`invert_b`.
+    pub fn solve_maxwell_pose(&self, p_bed: Vec3, a_deg: f32, b_deg: f32) -> MaxwellPoseSolution {
+        let rx_deg = if self.invert_a { -a_deg } else { a_deg };
+        let ry_deg = if self.invert_b { -b_deg } else { b_deg };
+        self.maxwell_coupling.solve_pose(p_bed, rx_deg, ry_deg)
+    }
+
+    /// Bounds tilting-bed `(a_deg, b_deg)` at `p_bed` against spherical bearing cone, radial MGN9
+    /// rail travel, and vertical Z actuator stroke limits.
+    pub fn clamp_ab_to_maxwell_limits(
+        &self,
+        p_bed: Vec3,
+        a_deg: f32,
+        b_deg: f32,
+    ) -> (f32, f32, MaxwellPoseSolution, MaxwellClampFlags) {
+        let mut flags = MaxwellClampFlags::default();
+        let raw_axis = self.ab_deg_to_nozzle_axis(a_deg, b_deg);
+        let raw_cone_deg = raw_axis.z.clamp(-1.0, 1.0).acos().to_degrees();
+        let max_cone = self.maxwell_coupling.max_bearing_tilt_deg.clamp(1.0, 85.0);
+        let (a_cone, b_cone) = if raw_cone_deg > max_cone + 1.0e-3 {
+            flags.bearing_clamped = true;
+            let (ac, bc, _) = self.nozzle_axis_to_ab_deg(raw_axis, max_cone);
+            (ac, bc)
+        } else {
+            (a_deg, b_deg)
+        };
+
+        let sol = self.solve_maxwell_pose(p_bed, a_cone, b_cone);
+        if sol.rails_ok && sol.z_stroke_ok {
+            return (a_cone, b_cone, sol, flags);
+        }
+
+        flags.rail_clamped = !sol.rails_ok;
+        flags.z_stroke_clamped = !sol.z_stroke_ok;
+
+        let sol0 = self.solve_maxwell_pose(p_bed, 0.0, 0.0);
+        if !sol0.z_stroke_ok {
+            flags.z_stroke_unreachable = true;
+            return (0.0, 0.0, sol0, flags);
+        }
+
+        let mut lo = 0.0f32;
+        let mut hi = 1.0f32;
+        let mut best_sol = sol0;
+        for _ in 0..14 {
+            let mid = 0.5 * (lo + hi);
+            let cand = self.solve_maxwell_pose(p_bed, mid * a_cone, mid * b_cone);
+            if cand.bearing_ok && cand.rails_ok && cand.z_stroke_ok {
+                lo = mid;
+                best_sol = cand;
+            } else {
+                hi = mid;
+            }
+        }
+        (lo * a_cone, lo * b_cone, best_sol, flags)
     }
 
     /// Returns `true` when the active kinematics mode physically tilts the build plate relative to
@@ -4801,6 +5311,15 @@ pub const PARAMETER_DOCS: &[ParameterDoc] = &[
         summary: "Bounds 5-axis segment traversal time by rotary axis rate/acceleration limits and smooths facet normal jitter.",
         details: "Couples rotary motion into the velocity lookahead planner so volumetric extrusion rate `Q`, dynamic Pressure Advance (`M572`), and melt-zone pressure compensation accurately reflect rotary-limited slowdowns.",
     },
+    ParameterDoc {
+        key: "machine.maxwell_coupling",
+        category: "Machine Tools & Multi-Axis Kinematics",
+        title: "3-Point Maxwell Tilting Bed Limits",
+        units: "mm, mm/s, mm/s², deg",
+        default_value: "Trident 300, 50 mm/s Z, 500 mm/s² Z, ±24° Igus ECLM",
+        summary: "Models a 3-leadscrew Maxwell bed (bed-pinned spherical joints on radial linear rails) where Z speed/accel limits translate into bed-position-dependent angular rates.",
+        details: "Evaluates all 3 Z actuator strokes, radial rail carriage windows, and spherical bearing cone limits across every segment, throttling linear speed, acceleration, and lookahead junctions whenever any screw or rail reaches its physical envelope.",
+    },
 
     // --- Print Bed & Auto-Arrangement ---
     ParameterDoc {
@@ -5291,5 +5810,108 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn test_maxwell_trident_250_300_derived_angular_rates_match_cad() {
+        let mut mc250 = MaxwellCouplingConfig::voron_trident_250();
+        mc250.max_z_speed_mms = 100.0;
+
+        // Verify flat home rail carriage positions match Trident 250 CAD (55.3 mm front, 82.2 mm rear)
+        let flat250 = mc250.solve_pose(Vec3::ZERO, 0.0, 0.0);
+        assert!(flat250.all_limits_ok());
+        assert!((flat250.rail_pos_mm[0] - 55.3).abs() < 0.2);
+        assert!((flat250.rail_pos_mm[1] - 55.3).abs() < 0.2);
+        assert!((flat250.rail_pos_mm[2] - 82.2).abs() < 0.2);
+        for &z in &flat250.actuator_z_mm {
+            assert!(z.abs() < 1.0e-4);
+        }
+
+        // Verify pure pitch/roll & 360-deg center vs worst-corner rates match CAD analysis
+        let sum250 = mc250.derived_angular_rate_summary(254.0, 254.0);
+        assert!(
+            (sum250.pure_pitch_center_deg_s - 47.7).abs() < 0.5,
+            "Expected ~47.7 deg/s center pitch, got {:.2}",
+            sum250.pure_pitch_center_deg_s
+        );
+        assert!(
+            (sum250.pure_roll_center_deg_s - 47.7).abs() < 0.5,
+            "Expected ~47.7 deg/s center roll, got {:.2}",
+            sum250.pure_roll_center_deg_s
+        );
+        assert!(
+            (sum250.center_min_deg_s - 39.0).abs() < 0.7,
+            "Expected ~39.0 deg/s 360-deg center floor, got {:.2}",
+            sum250.center_min_deg_s
+        );
+        assert!(
+            sum250.corner_min_deg_s < 0.5 * sum250.center_min_deg_s,
+            "Worst corner ({:.1}) must be under half of center rate ({:.1})",
+            sum250.corner_min_deg_s,
+            sum250.center_min_deg_s
+        );
+        assert!(
+            (sum250.corner_min_deg_s - 17.7).abs() < 0.7,
+            "Expected ~17.7 deg/s worst corner rate, got {:.2}",
+            sum250.corner_min_deg_s
+        );
+
+        // Verify ±24° pure poses remain within 100mm MGN9 rail margins on both 250 and 300
+        let mc300 = MaxwellCouplingConfig::voron_trident_300();
+        for (label, mc) in [("250", &mc250), ("300", &mc300)] {
+            for (rx, ry) in [(24.0, 0.0), (-24.0, 0.0), (0.0, 24.0), (0.0, -24.0)] {
+                let pose = mc.solve_pose(Vec3::ZERO, rx, ry);
+                assert!(
+                    pose.bearing_ok && pose.rails_ok,
+                    "Trident {label} pose ({rx}, {ry}) should clear bearing & rail limits: {pose:?}"
+                );
+                assert!(
+                    pose.min_rail_margin_mm > 2.0,
+                    "Trident {label} pose ({rx}, {ry}) min rail margin too small: {:.2}",
+                    pose.min_rail_margin_mm
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_maxwell_clamp_enforces_bearing_rail_and_z_stroke_limits() {
+        let mut mcfg = MachineKinematicsConfig {
+            kinematics_mode: FiveAxisKinematicsMode::FiveAxisTiltingBedAB,
+            bed_tilt_rate_model: BedTiltRateModel::ThreePointMaxwell,
+            maxwell_coupling: MaxwellCouplingConfig::voron_trident_250(),
+            ..Default::default()
+        };
+
+        // 1. Compound bearing cone clamp (~35 deg -> <= 24 deg)
+        let (a1, b1, sol1, flags1) = mcfg.clamp_ab_to_maxwell_limits(Vec3::ZERO, 28.0, 22.0);
+        assert!(flags1.bearing_clamped);
+        assert!(sol1.all_limits_ok());
+        assert!(sol1.compound_tilt_deg <= 24.01);
+        assert!(a1.abs() < 28.0 && b1.abs() < 22.0);
+
+        // 2. Z-stroke limit near bottom of travel (z = 195 mm vs 204.75 mm max Z down)
+        let (a2, b2, sol2, flags2) =
+            mcfg.clamp_ab_to_maxwell_limits(Vec3::new(0.0, 0.0, 195.0), 0.0, 20.0);
+        assert!(flags2.z_stroke_clamped);
+        assert!(!flags2.z_stroke_unreachable);
+        assert!(sol2.z_stroke_ok);
+        assert!(b2.abs() < 20.0 && a2.abs() < 0.01);
+        for &z in &sol2.actuator_z_mm {
+            assert!(z >= -mcfg.maxwell_coupling.z_actuator_down_max_mm - 0.01);
+        }
+
+        // 3. Rail stroke tightening triggers rail clamp while keeping rails_ok
+        mcfg.maxwell_coupling.rail_stroke_max_mm = [60.0, 60.0, 88.0];
+        let (_a3, b3, sol3, flags3) = mcfg.clamp_ab_to_maxwell_limits(Vec3::ZERO, 0.0, 22.0);
+        assert!(flags3.rail_clamped);
+        assert!(sol3.rails_ok);
+        assert!(b3.abs() < 22.0);
+
+        // 4. Out-of-stroke height flags unreachable cleanly
+        let (a4, b4, _sol4, flags4) =
+            mcfg.clamp_ab_to_maxwell_limits(Vec3::new(0.0, 0.0, 220.0), 10.0, 10.0);
+        assert!(flags4.z_stroke_unreachable);
+        assert_eq!((a4, b4), (0.0, 0.0));
     }
 }

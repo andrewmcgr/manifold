@@ -3668,6 +3668,7 @@ fn clone_planned_without_gcode_text(
         max_tool_iso_angle_deg: p.max_tool_iso_angle_deg,
         min_sdf_mm: p.min_sdf_mm,
         max_sdf_mm: p.max_sdf_mm,
+        kinematics_limits: p.kinematics_limits.clone(),
     }
 }
 
@@ -11241,6 +11242,7 @@ mod tests {
             max_tool_iso_angle_deg: 30.0,
             min_sdf_mm: -2.0,
             max_sdf_mm: 0.5,
+            kinematics_limits: Default::default(),
         };
 
         let mut vis = FieldVisualizationState::default();
@@ -14537,6 +14539,7 @@ mod tests {
             max_tool_iso_angle_deg: 0.0,
             min_sdf_mm: 0.0,
             max_sdf_mm: 0.0,
+            kinematics_limits: Default::default(),
         }
     }
 

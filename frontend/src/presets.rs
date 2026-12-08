@@ -4,10 +4,10 @@ use bevy::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::config::{
-    BedShape, BrickLayerMode, ClearancePointXZ, ClearanceProfileMode, FiveAxisKinematicsMode,
-    GcodeDialect, LayerHeightConfig, LineWidthConfig, MoonrakerNetworkConfig, OrderFieldMode,
-    PrintSequenceMode, PrinterNetworkProtocol, SlicerConfig, SolidInfillPattern,
-    SparseInfillPattern, SupportStyle, ToolConfig, WallPrintOrder,
+    BedShape, BedTiltRateModel, BrickLayerMode, ClearancePointXZ, ClearanceProfileMode,
+    FiveAxisKinematicsMode, GcodeDialect, LayerHeightConfig, LineWidthConfig, MaxwellCouplingConfig,
+    MoonrakerNetworkConfig, OrderFieldMode, PrintSequenceMode, PrinterNetworkProtocol, SlicerConfig,
+    SolidInfillPattern, SparseInfillPattern, SupportStyle, ToolConfig, WallPrintOrder,
 };
 
 /// Top-level tab in the left workspace panel (`Project Setup` vs. `Configuration`).
@@ -130,6 +130,10 @@ pub struct PrinterPreset {
     pub c_accel_deg_s2: f32,
     pub orientation_smoothing_window_mm: f32,
     pub bed_tilts_with_b: bool,
+    #[serde(default)]
+    pub bed_tilt_rate_model: BedTiltRateModel,
+    #[serde(default)]
+    pub maxwell_coupling: MaxwellCouplingConfig,
     pub use_inverse_time_feedrate_g93: bool,
 
     // Machine Motion Envelope & Stepper Dynamics
@@ -207,6 +211,8 @@ impl PrinterPreset {
             c_accel_deg_s2: cfg.machine.c_accel_deg_s2,
             orientation_smoothing_window_mm: cfg.machine.orientation_smoothing_window_mm,
             bed_tilts_with_b: cfg.machine.bed_tilts_with_b,
+            bed_tilt_rate_model: cfg.machine.bed_tilt_rate_model,
+            maxwell_coupling: cfg.machine.maxwell_coupling.clone(),
             use_inverse_time_feedrate_g93: cfg.machine.use_inverse_time_feedrate_g93,
             travel_speed_mms: cfg.gcode.travel_speed_mms,
             z_hop_speed_mms: cfg.gcode.z_hop_speed_mms,
@@ -263,6 +269,8 @@ impl PrinterPreset {
         cfg.machine.c_accel_deg_s2 = self.c_accel_deg_s2;
         cfg.machine.orientation_smoothing_window_mm = self.orientation_smoothing_window_mm;
         cfg.machine.bed_tilts_with_b = self.bed_tilts_with_b;
+        cfg.machine.bed_tilt_rate_model = self.bed_tilt_rate_model;
+        cfg.machine.maxwell_coupling = self.maxwell_coupling.clone();
         cfg.machine.use_inverse_time_feedrate_g93 = self.use_inverse_time_feedrate_g93;
         cfg.gcode.travel_speed_mms = self.travel_speed_mms;
         cfg.gcode.z_hop_speed_mms = self.z_hop_speed_mms;
@@ -354,6 +362,8 @@ impl PrinterPreset {
                 cfg.machine.orientation_smoothing_window_mm,
             )
             && self.bed_tilts_with_b == cfg.machine.bed_tilts_with_b
+            && self.bed_tilt_rate_model == cfg.machine.bed_tilt_rate_model
+            && self.maxwell_coupling == cfg.machine.maxwell_coupling
             && self.use_inverse_time_feedrate_g93 == cfg.machine.use_inverse_time_feedrate_g93
             && approx_eq(self.travel_speed_mms, cfg.gcode.travel_speed_mms)
             && approx_eq(self.z_hop_speed_mms, cfg.gcode.z_hop_speed_mms)
@@ -1594,6 +1604,36 @@ impl PresetLibrary {
         )
         .to_string();
 
+        let mut p_trident_5axis_250_ab = PrinterPreset::from_config(
+            "Voron Trident 5-Axis Tilting Bed (250³ A/B)",
+            &base_cfg,
+            true,
+        );
+        p_trident_5axis_250_ab.width_x = 250.0;
+        p_trident_5axis_250_ab.depth_y = 250.0;
+        p_trident_5axis_250_ab.height_z = 204.75;
+        p_trident_5axis_250_ab.gcode_origin_at_bed_center = true;
+        p_trident_5axis_250_ab.gcode_dialect = GcodeDialect::Klipper;
+        p_trident_5axis_250_ab.kinematics_mode = FiveAxisKinematicsMode::FiveAxisTiltingBedAB;
+        p_trident_5axis_250_ab.a_min_deg = -24.0;
+        p_trident_5axis_250_ab.a_max_deg = 24.0;
+        p_trident_5axis_250_ab.b_min_deg = -24.0;
+        p_trident_5axis_250_ab.b_max_deg = 24.0;
+        p_trident_5axis_250_ab.max_a_speed_deg_s = 60.0;
+        p_trident_5axis_250_ab.max_b_speed_deg_s = 60.0;
+        p_trident_5axis_250_ab.a_accel_deg_s2 = 300.0;
+        p_trident_5axis_250_ab.b_accel_deg_s2 = 300.0;
+        p_trident_5axis_250_ab.orientation_smoothing_window_mm = 2.5;
+        p_trident_5axis_250_ab.bed_tilts_with_b = true;
+        p_trident_5axis_250_ab.bed_tilt_rate_model = BedTiltRateModel::ThreePointMaxwell;
+        p_trident_5axis_250_ab.maxwell_coupling = MaxwellCouplingConfig::voron_trident_250();
+        p_trident_5axis_250_ab.outer_wall_accel_mms2 = 2500.0;
+        p_trident_5axis_250_ab.inner_wall_accel_mms2 = 4000.0;
+        p_trident_5axis_250_ab.infill_accel_mms2 = 6000.0;
+        p_trident_5axis_250_ab.travel_accel_mms2 = 9000.0;
+        p_trident_5axis_250_ab.start_gcode_template = p_5axis.start_gcode_template.clone();
+        p_trident_5axis_250_ab.end_gcode_template = p_5axis.end_gcode_template.clone();
+
         let mut p_trident_5axis_ab = PrinterPreset::from_config(
             "Voron Trident 5-Axis Tilting Bed (300³ A/B)",
             &base_cfg,
@@ -1601,20 +1641,22 @@ impl PresetLibrary {
         );
         p_trident_5axis_ab.width_x = 300.0;
         p_trident_5axis_ab.depth_y = 300.0;
-        p_trident_5axis_ab.height_z = 250.0;
+        p_trident_5axis_ab.height_z = 204.75;
         p_trident_5axis_ab.gcode_origin_at_bed_center = true;
         p_trident_5axis_ab.gcode_dialect = GcodeDialect::Klipper;
         p_trident_5axis_ab.kinematics_mode = FiveAxisKinematicsMode::FiveAxisTiltingBedAB;
-        p_trident_5axis_ab.a_min_deg = -45.0;
-        p_trident_5axis_ab.a_max_deg = 45.0;
-        p_trident_5axis_ab.b_min_deg = -45.0;
-        p_trident_5axis_ab.b_max_deg = 45.0;
+        p_trident_5axis_ab.a_min_deg = -24.0;
+        p_trident_5axis_ab.a_max_deg = 24.0;
+        p_trident_5axis_ab.b_min_deg = -24.0;
+        p_trident_5axis_ab.b_max_deg = 24.0;
         p_trident_5axis_ab.max_a_speed_deg_s = 60.0;
         p_trident_5axis_ab.max_b_speed_deg_s = 60.0;
         p_trident_5axis_ab.a_accel_deg_s2 = 300.0;
         p_trident_5axis_ab.b_accel_deg_s2 = 300.0;
         p_trident_5axis_ab.orientation_smoothing_window_mm = 2.5;
         p_trident_5axis_ab.bed_tilts_with_b = true;
+        p_trident_5axis_ab.bed_tilt_rate_model = BedTiltRateModel::ThreePointMaxwell;
+        p_trident_5axis_ab.maxwell_coupling = MaxwellCouplingConfig::voron_trident_300();
         p_trident_5axis_ab.outer_wall_accel_mms2 = 2500.0;
         p_trident_5axis_ab.inner_wall_accel_mms2 = 4000.0;
         p_trident_5axis_ab.infill_accel_mms2 = 6000.0;
@@ -1810,6 +1852,7 @@ impl PresetLibrary {
             p_bambu_a1_ams,
             p_bambu_a1_mini,
             p_5axis,
+            p_trident_5axis_250_ab,
             p_trident_5axis_ab,
             p_rrf_5axis_bc,
             p_6axis,

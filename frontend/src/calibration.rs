@@ -1597,6 +1597,7 @@ fn finalize_calibration_gcode_result(
         max_tool_iso_angle_deg: 0.0,
         min_sdf_mm: -2.0,
         max_sdf_mm: 0.5,
+        kinematics_limits: Default::default(),
     }
 }
 

@@ -11,11 +11,11 @@ use crate::calibration::{
     EmCalibrationPass, PaCalibrationMode, TransientCalibrationPass,
 };
 use crate::config::{
-    lookup_parameter_doc, BedShape, BrickLayerMode, ClearancePointXZ, ClearanceProfileMode,
-    FiveAxisKinematicsMode, GcodeDialect, InfillFilamentMode, ObjectFilamentMode, OrderFieldMode,
-    PointNormalHint, PrintSequenceMode, PrinterNetworkProtocol, PurgeMode, SlicerConfig,
-    SolidInfillPattern, SparseInfillPattern, SupportStyle, SurfaceHintMode, ToolConfig,
-    WallPrintOrder,
+    lookup_parameter_doc, BedShape, BedTiltRateModel, BrickLayerMode, ClearancePointXZ,
+    ClearanceProfileMode, FiveAxisKinematicsMode, GcodeDialect, InfillFilamentMode,
+    MaxwellCouplingConfig, ObjectFilamentMode, OrderFieldMode, PointNormalHint, PrintSequenceMode,
+    PrinterNetworkProtocol, PurgeMode, SlicerConfig, SolidInfillPattern, SparseInfillPattern,
+    SupportStyle, SurfaceHintMode, ToolConfig, WallPrintOrder,
 };
 use crate::field_vis::{
     high_contrast_parameter_ramp, nozzle_sdf_reference_layer_height_mm, nozzle_sdf_signed_t,
@@ -4989,6 +4989,227 @@ fn render_printer_config_tab(
                     )
                     .changed();
             });
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Bed Tilt Rate Model:");
+                for model in BedTiltRateModel::ALL {
+                    dirty_gcode |= ui
+                        .selectable_value(
+                            &mut config.machine.bed_tilt_rate_model,
+                            model,
+                            model.label(),
+                        )
+                        .changed();
+                }
+                param_help_button(ui, "machine.maxwell_coupling");
+            });
+            if config.machine.bed_tilt_rate_model == BedTiltRateModel::ThreePointMaxwell {
+                ui.indent("maxwell_coupling_panel", |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("Maxwell Geometry Preset:");
+                        for (label, mc) in [
+                            ("Trident 250", MaxwellCouplingConfig::voron_trident_250()),
+                            ("Trident 300", MaxwellCouplingConfig::voron_trident_300()),
+                            ("Trident 350", MaxwellCouplingConfig::voron_trident_350(false)),
+                            ("350 (+50Z)", MaxwellCouplingConfig::voron_trident_350(true)),
+                        ] {
+                            if ui.small_button(label).clicked() {
+                                let spd = config.machine.maxwell_coupling.max_z_speed_mms;
+                                let acc = config.machine.maxwell_coupling.max_z_accel_mms2;
+                                let scv = config.machine.maxwell_coupling.z_junction_scv_mms;
+                                config.machine.maxwell_coupling = mc;
+                                config.machine.maxwell_coupling.max_z_speed_mms = spd;
+                                config.machine.maxwell_coupling.max_z_accel_mms2 = acc;
+                                config.machine.maxwell_coupling.z_junction_scv_mms = scv;
+                                dirty_gcode = true;
+                            }
+                        }
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("Z Screw Limits:");
+                        dirty_gcode |= ui
+                            .add(
+                                egui::DragValue::new(
+                                    &mut config.machine.maxwell_coupling.max_z_speed_mms,
+                                )
+                                .speed(1.0)
+                                .range(1.0..=500.0)
+                                .prefix("Max Vz: ")
+                                .suffix(" mm/s"),
+                            )
+                            .changed();
+                        dirty_gcode |= ui
+                            .add(
+                                egui::DragValue::new(
+                                    &mut config.machine.maxwell_coupling.max_z_accel_mms2,
+                                )
+                                .speed(10.0)
+                                .range(10.0..=10000.0)
+                                .prefix("Az: ")
+                                .suffix(" mm/s²"),
+                            )
+                            .changed();
+                        dirty_gcode |= ui
+                            .add(
+                                egui::DragValue::new(
+                                    &mut config.machine.maxwell_coupling.z_junction_scv_mms,
+                                )
+                                .speed(0.1)
+                                .range(0.05..=50.0)
+                                .prefix("Z SCV: ")
+                                .suffix(" mm/s"),
+                            )
+                            .changed();
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("Envelope:");
+                        dirty_gcode |= ui
+                            .add(
+                                egui::DragValue::new(
+                                    &mut config.machine.maxwell_coupling.max_bearing_tilt_deg,
+                                )
+                                .speed(0.5)
+                                .range(1.0..=60.0)
+                                .prefix("Bearing Cone: ±")
+                                .suffix("°"),
+                            )
+                            .changed();
+                        dirty_gcode |= ui
+                            .add(
+                                egui::DragValue::new(
+                                    &mut config.machine.maxwell_coupling.pivot_z_offset_mm,
+                                )
+                                .speed(0.2)
+                                .range(0.0..=200.0)
+                                .prefix("Pivot Drop: ")
+                                .suffix(" mm"),
+                            )
+                            .changed();
+                        dirty_gcode |= ui
+                            .add(
+                                egui::DragValue::new(
+                                    &mut config.machine.maxwell_coupling.z_actuator_up_max_mm,
+                                )
+                                .speed(0.5)
+                                .range(0.0..=500.0)
+                                .prefix("Z Up: +")
+                                .suffix(" mm"),
+                            )
+                            .changed();
+                        dirty_gcode |= ui
+                            .add(
+                                egui::DragValue::new(
+                                    &mut config.machine.maxwell_coupling.z_actuator_down_max_mm,
+                                )
+                                .speed(1.0)
+                                .range(5.0..=1000.0)
+                                .prefix("Z Down: ")
+                                .suffix(" mm"),
+                            )
+                            .changed();
+                    });
+                    let rate_sum = config
+                        .machine
+                        .maxwell_coupling
+                        .derived_angular_rate_summary(config.bed.width_x, config.bed.depth_y);
+                    ui.small(format!(
+                        "Derived tilt rate @ {:.0} mm/s Z: Center {:.1}–{:.1}°/s (Pitch {:.1}, Roll {:.1}) | Worst Corner {:.1}–{:.1}°/s",
+                        config.machine.maxwell_coupling.max_z_speed_mms,
+                        rate_sum.center_min_deg_s,
+                        rate_sum.center_max_deg_s,
+                        rate_sum.pure_pitch_center_deg_s,
+                        rate_sum.pure_roll_center_deg_s,
+                        rate_sum.corner_min_deg_s,
+                        rate_sum.corner_max_deg_s,
+                    ));
+                    egui::CollapsingHeader::new("Maxwell Pivot / Leadscrew / Rail Geometry (mm)")
+                        .id_source("maxwell_geometry_table")
+                        .default_open(false)
+                        .show(ui, |ui| {
+                            egui::Grid::new("maxwell_corners_grid")
+                                .num_columns(7)
+                                .spacing([6.0, 4.0])
+                                .show(ui, |ui| {
+                                    ui.strong("Corner");
+                                    ui.strong("Pivot X");
+                                    ui.strong("Pivot Y");
+                                    ui.strong("Screw X");
+                                    ui.strong("Screw Y");
+                                    ui.strong("Rail Min");
+                                    ui.strong("Rail Max");
+                                    ui.end_row();
+                                    let labels = ["Front-L", "Front-R", "Rear"];
+                                    for (idx, lbl) in labels.iter().enumerate() {
+                                        ui.label(*lbl);
+                                        dirty_gcode |= ui
+                                            .add(
+                                                egui::DragValue::new(
+                                                    &mut config.machine.maxwell_coupling.pivot_xy_mm
+                                                        [idx][0],
+                                                )
+                                                .speed(0.5),
+                                            )
+                                            .changed();
+                                        dirty_gcode |= ui
+                                            .add(
+                                                egui::DragValue::new(
+                                                    &mut config.machine.maxwell_coupling.pivot_xy_mm
+                                                        [idx][1],
+                                                )
+                                                .speed(0.5),
+                                            )
+                                            .changed();
+                                        dirty_gcode |= ui
+                                            .add(
+                                                egui::DragValue::new(
+                                                    &mut config
+                                                        .machine
+                                                        .maxwell_coupling
+                                                        .leadscrew_xy_mm[idx][0],
+                                                )
+                                                .speed(0.5),
+                                            )
+                                            .changed();
+                                        dirty_gcode |= ui
+                                            .add(
+                                                egui::DragValue::new(
+                                                    &mut config
+                                                        .machine
+                                                        .maxwell_coupling
+                                                        .leadscrew_xy_mm[idx][1],
+                                                )
+                                                .speed(0.5),
+                                            )
+                                            .changed();
+                                        dirty_gcode |= ui
+                                            .add(
+                                                egui::DragValue::new(
+                                                    &mut config
+                                                        .machine
+                                                        .maxwell_coupling
+                                                        .rail_stroke_min_mm[idx],
+                                                )
+                                                .speed(0.5)
+                                                .range(0.0..=500.0),
+                                            )
+                                            .changed();
+                                        dirty_gcode |= ui
+                                            .add(
+                                                egui::DragValue::new(
+                                                    &mut config
+                                                        .machine
+                                                        .maxwell_coupling
+                                                        .rail_stroke_max_mm[idx],
+                                                )
+                                                .speed(0.5)
+                                                .range(0.0..=500.0),
+                                            )
+                                            .changed();
+                                        ui.end_row();
+                                    }
+                                });
+                        });
+                });
+            }
             ui.horizontal(|ui| {
                 dirty_gcode |= ui
                     .checkbox(
@@ -10685,6 +10906,22 @@ fn render_view_and_inspection_panel(
                 ui.small(format!(
                     "Moves: {} extruding, {} travels, {} retracts",
                     planned.extruding_move_count, planned.travel_move_count, planned.retract_count,
+                ));
+            }
+            if planned.kinematics_limits.active_maxwell {
+                let kl = &planned.kinematics_limits;
+                ui.small(format!(
+                    "Maxwell Z: peak {:.1} mm/s | Z stroke [{:.1}..{:.1}] mm | min rail margin {:.1} mm | throttled (V/A/J): {}/{}/{} | clamped (B/R/Z): {}/{}/{}",
+                    kl.max_actuator_z_speed_mms,
+                    kl.min_actuator_z_mm,
+                    kl.max_actuator_z_mm,
+                    kl.min_rail_margin_mm,
+                    kl.z_speed_throttled_segments,
+                    kl.z_accel_throttled_segments,
+                    kl.z_junction_throttled_count,
+                    kl.bearing_clamped_segments,
+                    kl.rail_clamped_segments,
+                    kl.z_stroke_clamped_segments,
                 ));
             }
         }

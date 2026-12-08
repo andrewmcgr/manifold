@@ -374,6 +374,68 @@ pub struct PlannedGcodeResult {
     pub max_tool_iso_angle_deg: f32,
     pub min_sdf_mm: f32,
     pub max_sdf_mm: f32,
+    pub kinematics_limits: FiveAxisKinematicsLimitReport,
+}
+
+/// Summary of 3-point Maxwell bed-tilt coupling envelopes and throttles observed during G-code planning.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct FiveAxisKinematicsLimitReport {
+    pub active_maxwell: bool,
+    pub max_actuator_z_speed_mms: f32,
+    pub min_actuator_z_mm: f32,
+    pub max_actuator_z_mm: f32,
+    pub min_rail_margin_mm: f32,
+    pub max_compound_tilt_deg: f32,
+    pub bearing_clamped_segments: usize,
+    pub rail_clamped_segments: usize,
+    pub z_stroke_clamped_segments: usize,
+    pub z_stroke_unreachable_segments: usize,
+    pub z_speed_throttled_segments: usize,
+    pub z_accel_throttled_segments: usize,
+    pub z_junction_throttled_count: usize,
+}
+
+impl FiveAxisKinematicsLimitReport {
+    fn begin_maxwell(&mut self) {
+        if !self.active_maxwell {
+            self.active_maxwell = true;
+            self.min_actuator_z_mm = f32::INFINITY;
+            self.max_actuator_z_mm = f32::NEG_INFINITY;
+            self.min_rail_margin_mm = f32::INFINITY;
+        }
+    }
+
+    fn finalize_ranges(&mut self) {
+        if !self.min_actuator_z_mm.is_finite() {
+            self.min_actuator_z_mm = 0.0;
+        }
+        if !self.max_actuator_z_mm.is_finite() {
+            self.max_actuator_z_mm = 0.0;
+        }
+        if !self.min_rail_margin_mm.is_finite() {
+            self.min_rail_margin_mm = 0.0;
+        }
+    }
+
+    pub fn merge(&mut self, other: &Self) {
+        if !other.active_maxwell {
+            return;
+        }
+        self.begin_maxwell();
+        self.max_actuator_z_speed_mms =
+            self.max_actuator_z_speed_mms.max(other.max_actuator_z_speed_mms);
+        self.min_actuator_z_mm = self.min_actuator_z_mm.min(other.min_actuator_z_mm);
+        self.max_actuator_z_mm = self.max_actuator_z_mm.max(other.max_actuator_z_mm);
+        self.min_rail_margin_mm = self.min_rail_margin_mm.min(other.min_rail_margin_mm);
+        self.max_compound_tilt_deg = self.max_compound_tilt_deg.max(other.max_compound_tilt_deg);
+        self.bearing_clamped_segments += other.bearing_clamped_segments;
+        self.rail_clamped_segments += other.rail_clamped_segments;
+        self.z_stroke_clamped_segments += other.z_stroke_clamped_segments;
+        self.z_stroke_unreachable_segments += other.z_stroke_unreachable_segments;
+        self.z_speed_throttled_segments += other.z_speed_throttled_segments;
+        self.z_accel_throttled_segments += other.z_accel_throttled_segments;
+        self.z_junction_throttled_count += other.z_junction_throttled_count;
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1835,9 +1897,11 @@ fn subdivide_long_segments(pts: Vec<WorkingVertex>) -> Vec<WorkingVertex> {
 pub(crate) fn assign_five_axis_bc_postures_and_rotary_limits(
     segments: &mut [PlannedSegment],
     machine: &MachineKinematicsConfig,
+    bed_origin_offset: Vec3,
     max_tool_tilt_deg: f32,
     curr_b_deg: &mut f32,
     curr_c_deg: &mut f32,
+    limit_report: &mut FiveAxisKinematicsLimitReport,
 ) {
     let n = segments.len();
     if n == 0 {
@@ -1845,6 +1909,10 @@ pub(crate) fn assign_five_axis_bc_postures_and_rotary_limits(
     }
     let is_five_axis = machine.kinematics_mode.is_five_axis();
     let is_bc_polar = machine.kinematics_mode == FiveAxisKinematicsMode::FiveAxisBC;
+    let maxwell_active = machine.is_maxwell_bed_active();
+    if maxwell_active {
+        limit_report.begin_maxwell();
+    }
     if !is_five_axis && max_tool_tilt_deg <= 1.0e-4 {
         let b_const = *curr_b_deg;
         let c_const = *curr_c_deg;
@@ -1871,6 +1939,8 @@ pub(crate) fn assign_five_axis_bc_postures_and_rotary_limits(
             machine.c_accel_deg_s2.max(10.0),
         ),
     };
+    let max_z_spd = machine.maxwell_coupling.max_z_speed_mms.max(1.0);
+    let max_z_acc = machine.maxwell_coupling.max_z_accel_mms2.max(10.0);
 
     for i in 0..n {
         let mut solved_by_lookahead = false;
@@ -1952,15 +2022,41 @@ pub(crate) fn assign_five_axis_bc_postures_and_rotary_limits(
         }
 
         // Standard endpoint IK if not already populated by zenith lookahead above
+        let mut maxwell_sol1 = None;
         if !solved_by_lookahead {
             let b0 = *curr_b_deg;
             let c0 = *curr_c_deg;
-            let (b1, c1, _) = machine.nozzle_axis_to_bc_deg(
+            let (mut b1, mut c1, _) = machine.nozzle_axis_to_bc_deg(
                 segments[i].nozzle_bed_1,
                 b0,
                 c0,
                 max_tool_tilt_deg,
             );
+            if maxwell_active {
+                let (ac, bc, sol1, flags) = machine.clamp_ab_to_maxwell_limits(
+                    segments[i].p1_bed - bed_origin_offset,
+                    b1,
+                    c1,
+                );
+                if flags.bearing_clamped {
+                    limit_report.bearing_clamped_segments += 1;
+                }
+                if flags.rail_clamped {
+                    limit_report.rail_clamped_segments += 1;
+                }
+                if flags.z_stroke_clamped {
+                    limit_report.z_stroke_clamped_segments += 1;
+                }
+                if flags.z_stroke_unreachable {
+                    limit_report.z_stroke_unreachable_segments += 1;
+                }
+                if flags.bearing_clamped || flags.rail_clamped || flags.z_stroke_clamped {
+                    segments[i].nozzle_bed_1 = machine.ab_deg_to_nozzle_axis(ac, bc);
+                }
+                b1 = ac;
+                c1 = bc;
+                maxwell_sol1 = Some(sol1);
+            }
             segments[i].b0_deg = b0;
             segments[i].c0_deg = c0;
             segments[i].b1_deg = b1;
@@ -1973,17 +2069,9 @@ pub(crate) fn assign_five_axis_bc_postures_and_rotary_limits(
             let seg = &mut segments[i];
             let db = (seg.b1_deg - seg.b0_deg).abs();
             let dc = (seg.c1_deg - seg.c0_deg).abs();
+            let mut t_req = 0.0f32;
             if db > 1.0e-4 || dc > 1.0e-4 {
-                let t_rot_spd = (db / max_rot1_spd).max(dc / max_rot2_spd);
-                if t_rot_spd > 1.0e-5 {
-                    let v_rot_cap = (seg.length_mm / t_rot_spd).max(0.5);
-                    seg.nominal_speed_mms = seg.nominal_speed_mms.min(v_rot_cap);
-                    seg.cruise_speed_mms = seg.cruise_speed_mms.min(seg.nominal_speed_mms);
-                    seg.duration_s = seg
-                        .duration_s
-                        .max(t_rot_spd)
-                        .max((seg.length_mm / seg.nominal_speed_mms.max(0.5)).max(1.0e-4));
-                }
+                t_req = (db / max_rot1_spd).max(dc / max_rot2_spd);
                 if db > 0.05 {
                     let a_b_lin = (max_rot1_acc * (seg.length_mm / db)).max(50.0);
                     seg.accel_mms2 = seg.accel_mms2.min(a_b_lin);
@@ -1992,6 +2080,53 @@ pub(crate) fn assign_five_axis_bc_postures_and_rotary_limits(
                     let a_c_lin = (max_rot2_acc * (seg.length_mm / dc)).max(50.0);
                     seg.accel_mms2 = seg.accel_mms2.min(a_c_lin);
                 }
+            }
+
+            if let Some(sol1) = maxwell_sol1 {
+                let z0 = machine.maxwell_coupling.actuator_z_mm_for_nozzle_axis(
+                    seg.p0_bed - bed_origin_offset,
+                    machine.ab_deg_to_nozzle_axis(seg.b0_deg, seg.c0_deg),
+                );
+                let z1 = sol1.actuator_z_mm;
+                let max_abs_dz = (0..3)
+                    .map(|k| (z1[k] - z0[k]).abs())
+                    .fold(0.0f32, f32::max);
+                for k in 0..3 {
+                    limit_report.min_actuator_z_mm =
+                        limit_report.min_actuator_z_mm.min(z0[k]).min(z1[k]);
+                    limit_report.max_actuator_z_mm =
+                        limit_report.max_actuator_z_mm.max(z0[k]).max(z1[k]);
+                }
+                limit_report.min_rail_margin_mm =
+                    limit_report.min_rail_margin_mm.min(sol1.min_rail_margin_mm);
+                limit_report.max_compound_tilt_deg =
+                    limit_report.max_compound_tilt_deg.max(sol1.compound_tilt_deg);
+
+                let t_z_spd = max_abs_dz / max_z_spd;
+                if t_z_spd > 1.0e-5 {
+                    let v_z_cap = (seg.length_mm / t_z_spd).max(0.5);
+                    if v_z_cap < seg.nominal_speed_mms - 1.0e-3 {
+                        limit_report.z_speed_throttled_segments += 1;
+                    }
+                    t_req = t_req.max(t_z_spd);
+                }
+                if max_abs_dz > 1.0e-4 {
+                    let a_z_lin = (max_z_acc * (seg.length_mm / max_abs_dz)).max(20.0);
+                    if a_z_lin < seg.accel_mms2 - 1.0e-3 {
+                        seg.accel_mms2 = a_z_lin;
+                        limit_report.z_accel_throttled_segments += 1;
+                    }
+                }
+            }
+
+            if t_req > 1.0e-5 {
+                let v_rot_cap = (seg.length_mm / t_req).max(0.5);
+                seg.nominal_speed_mms = seg.nominal_speed_mms.min(v_rot_cap);
+                seg.cruise_speed_mms = seg.cruise_speed_mms.min(seg.nominal_speed_mms);
+                seg.duration_s = seg
+                    .duration_s
+                    .max(t_req)
+                    .max((seg.length_mm / seg.nominal_speed_mms.max(0.5)).max(1.0e-4));
             }
         }
     }
@@ -2102,16 +2237,52 @@ pub fn stepper_max_reachable_velocity(
 
 /// Runs forward/backward chained velocity lookahead and enforces `minimum_cruise_ratio`
 /// without ever clamping `cruise_speed_mms` below `max(entry_speed_mms, exit_speed_mms)`.
-fn plan_velocity_lookahead(segments: &mut [PlannedSegment], cfg: &GcodeProcessConfig) {
+///
+/// When 3-point Maxwell tilting-bed kinematics are active, also enforces Z-actuator
+/// junction velocity continuity (`z_junction_scv_mms`) across actuator slope changes
+/// and returns `(z_junction_throttled_count, max_actuator_z_speed_mms)`.
+fn plan_velocity_lookahead(
+    segments: &mut [PlannedSegment],
+    cfg: &GcodeProcessConfig,
+    machine: &MachineKinematicsConfig,
+    bed_origin_offset: Vec3,
+) -> (usize, f32) {
     let n = segments.len();
     if n == 0 {
-        return;
+        return (0, 0.0);
     }
+
+    let maxwell_active = machine.is_maxwell_bed_active();
+    let maxwell_slopes: Vec<[f32; 3]> = if maxwell_active {
+        segments
+            .iter()
+            .map(|seg| {
+                let len = seg.length_mm.max(1.0e-4);
+                let z0 = machine.maxwell_coupling.actuator_z_mm_for_nozzle_axis(
+                    seg.p0_bed - bed_origin_offset,
+                    machine.ab_deg_to_nozzle_axis(seg.b0_deg, seg.c0_deg),
+                );
+                let z1 = machine.maxwell_coupling.actuator_z_mm_for_nozzle_axis(
+                    seg.p1_bed - bed_origin_offset,
+                    machine.ab_deg_to_nozzle_axis(seg.b1_deg, seg.c1_deg),
+                );
+                [
+                    (z1[0] - z0[0]) / len,
+                    (z1[1] - z0[1]) / len,
+                    (z1[2] - z0[2]) / len,
+                ]
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
 
     // 1. Initialize junction boundary speeds from Klipper SCV corner kinematics
     let mut junction_max = vec![0.0f32; n + 1];
     junction_max[0] = 0.0;
     junction_max[n] = 0.0;
+    let mut z_junction_throttled_count = 0usize;
+    let z_junc_scv = machine.maxwell_coupling.z_junction_scv_mms.max(0.1);
 
     for i in 1..n {
         let prev = &segments[i - 1];
@@ -2129,7 +2300,7 @@ fn plan_velocity_lookahead(segments: &mut [PlannedSegment], cfg: &GcodeProcessCo
         let d_in = (prev.p1_bed - prev.p0_bed).try_normalize().unwrap_or(Vec3::X);
         let d_out = (curr.p1_bed - curr.p0_bed).try_normalize().unwrap_or(Vec3::X);
         let accel = prev.accel_mms2.min(curr.accel_mms2);
-        let (v_corner, _) = compute_klipper_corner_kinematics(
+        let (mut v_corner, _) = compute_klipper_corner_kinematics(
             d_in,
             d_out,
             cfg.square_corner_velocity_mms,
@@ -2139,6 +2310,20 @@ fn plan_velocity_lookahead(segments: &mut [PlannedSegment], cfg: &GcodeProcessCo
             prev.length_mm,
             curr.length_mm,
         );
+        if maxwell_active {
+            let s_prev = maxwell_slopes[i - 1];
+            let s_curr = maxwell_slopes[i];
+            let max_dm = (0..3)
+                .map(|k| (s_curr[k] - s_prev[k]).abs())
+                .fold(0.0f32, f32::max);
+            if max_dm > 1.0e-4 {
+                let v_z_junc = z_junc_scv / max_dm;
+                if v_z_junc < v_corner - 1.0e-3 {
+                    v_corner = v_z_junc.max(0.5);
+                    z_junction_throttled_count += 1;
+                }
+            }
+        }
         junction_max[i] = v_corner;
     }
 
@@ -2170,6 +2355,7 @@ fn plan_velocity_lookahead(segments: &mut [PlannedSegment], cfg: &GcodeProcessCo
 
     // 4. Finalize per-segment `(entry_speed_mms, cruise_speed_mms, exit_speed_mms, duration_s)`
     let rho = cfg.minimum_cruise_ratio.clamp(0.0, 0.95);
+    let mut max_actuator_z_speed_mms = 0.0f32;
     for i in 0..n {
         let seg = &mut segments[i];
         let v0 = junction_max[i].min(seg.nominal_speed_mms);
@@ -2196,7 +2382,16 @@ fn plan_velocity_lookahead(segments: &mut [PlannedSegment], cfg: &GcodeProcessCo
         seg.cruise_speed_mms = v_cruise;
         seg.exit_speed_mms = v1;
         seg.duration_s = (t_accel + t_cruise + t_decel).max(1.0e-4);
+
+        if maxwell_active {
+            let v_peak = v_cruise.max(v0).max(v1);
+            let s = maxwell_slopes[i];
+            let z_spd = v_peak * s[0].abs().max(s[1].abs()).max(s[2].abs());
+            max_actuator_z_speed_mms = max_actuator_z_speed_mms.max(z_spd);
+        }
     }
+
+    (z_junction_throttled_count, max_actuator_z_speed_mms)
 }
 
 /// Optional slicer-side Pressure Advance subdivision (`Section 3.6`): splits acceleration and
@@ -5250,6 +5445,7 @@ fn empty_planned_gcode_result() -> PlannedGcodeResult {
         max_tool_iso_angle_deg: 0.0,
         min_sdf_mm: -2.0,
         max_sdf_mm: 0.5,
+        kinematics_limits: Default::default(),
     }
 }
 
@@ -6977,33 +7173,60 @@ fn plan_and_emit_gcode_core(
         });
     }
 
+    let mut limit_report = FiveAxisKinematicsLimitReport::default();
     for layer in &mut planned_layers {
         assign_five_axis_bc_postures_and_rotary_limits(
             &mut layer.segments,
             &mcfg,
+            bed_origin_offset,
             max_tool_tilt_deg,
             &mut curr_b_deg,
             &mut curr_c_deg,
+            &mut limit_report,
         );
     }
 
     if num_threads <= 1 || num_planned_layers < 8 {
         for layer in &mut planned_layers {
-            plan_velocity_lookahead(&mut layer.segments, &gcfg);
+            let (j_cnt, max_z_spd) =
+                plan_velocity_lookahead(&mut layer.segments, &gcfg, &mcfg, bed_origin_offset);
+            limit_report.z_junction_throttled_count += j_cnt;
+            limit_report.max_actuator_z_speed_mms =
+                limit_report.max_actuator_z_speed_mms.max(max_z_spd);
         }
     } else {
         let chunk_size = num_planned_layers.div_ceil(num_threads);
         std::thread::scope(|s| {
+            let mut handles = Vec::new();
             for chunk in planned_layers.chunks_mut(chunk_size) {
                 let gcfg_ref = &gcfg;
-                s.spawn(move || {
+                let mcfg_ref = &mcfg;
+                handles.push(s.spawn(move || {
+                    let mut chunk_j = 0usize;
+                    let mut chunk_max_z = 0.0f32;
                     for layer in chunk {
-                        plan_velocity_lookahead(&mut layer.segments, gcfg_ref);
+                        let (j_cnt, max_z_spd) = plan_velocity_lookahead(
+                            &mut layer.segments,
+                            gcfg_ref,
+                            mcfg_ref,
+                            bed_origin_offset,
+                        );
+                        chunk_j += j_cnt;
+                        chunk_max_z = chunk_max_z.max(max_z_spd);
                     }
-                });
+                    (chunk_j, chunk_max_z)
+                }));
+            }
+            for h in handles {
+                if let Ok((chunk_j, chunk_max_z)) = h.join() {
+                    limit_report.z_junction_throttled_count += chunk_j;
+                    limit_report.max_actuator_z_speed_mms =
+                        limit_report.max_actuator_z_speed_mms.max(chunk_max_z);
+                }
             }
         });
     }
+    limit_report.finalize_ranges();
 
     // 5. End-of-Print Reverse-Wipe & Outward Clearance Lift (Section 2.5)
     let last_step_obj_idx = scheduled_steps.last().map(|s| s.obj_idx).unwrap_or(0);
@@ -8121,6 +8344,7 @@ fn plan_and_emit_gcode_core(
         max_tool_iso_angle_deg: max_iso_angle,
         min_sdf_mm: min_sdf,
         max_sdf_mm: max_sdf,
+        kinematics_limits: limit_report,
     }
 }
 
@@ -8303,6 +8527,7 @@ pub fn combine_planned_objects_into_plate_result(
             max_tool_iso_angle_deg: 45.0,
             min_sdf_mm: -2.0,
             max_sdf_mm: 0.5,
+            kinematics_limits: Default::default(),
         };
     }
 
@@ -8383,8 +8608,10 @@ pub fn combine_planned_objects_into_plate_result(
     let mut min_sdf = f32::INFINITY;
     let mut max_sdf = f32::NEG_INFINITY;
     let mut used_types: Vec<String> = Vec::new();
+    let mut combined_limits = FiveAxisKinematicsLimitReport::default();
 
     for (_, p, obj_tf) in planned_objects {
+        combined_limits.merge(&p.kinematics_limits);
         total_layers_sum += p.layers.len();
         total_time_s += p.total_time_s;
         total_filament_mm += p.total_filament_mm;
@@ -8663,6 +8890,7 @@ pub fn combine_planned_objects_into_plate_result(
         max_tool_iso_angle_deg: max_iso_angle,
         min_sdf_mm: min_sdf,
         max_sdf_mm: max_sdf,
+        kinematics_limits: combined_limits,
     }
 }
 
@@ -11313,5 +11541,138 @@ mod tests {
                 .all(|w| w[0].0 <= w[1].0 && w[0].1 >= w[1].1),
             "Expected monotonic combined M73 P/R sequence, got {combined_pr:?}"
         );
+    }
+
+    #[test]
+    fn test_maxwell_bed_location_dependent_rate_accel_and_lookahead_limits() {
+        let mut cfg = SlicerConfig::default();
+        cfg.bed.width_x = 250.0;
+        cfg.bed.depth_y = 250.0;
+        cfg.bed.height_z = 204.75;
+        cfg.gcode.emit_thumbnails = false;
+        cfg.gcode.enable_auto_brim = false;
+        cfg.gcode.first_layer_speed_mms = 120.0;
+        cfg.gcode.outer_wall_speed_mms = 120.0;
+        cfg.gcode.outer_wall_accel_mms2 = 5000.0;
+        cfg.gcode.square_corner_velocity_mms = 8.0;
+        cfg.machine.kinematics_mode = FiveAxisKinematicsMode::FiveAxisTiltingBedAB;
+        cfg.machine.a_min_deg = -45.0;
+        cfg.machine.a_max_deg = 45.0;
+        cfg.machine.b_min_deg = -45.0;
+        cfg.machine.b_max_deg = 45.0;
+        cfg.machine.max_a_speed_deg_s = 120.0;
+        cfg.machine.max_b_speed_deg_s = 120.0;
+        cfg.machine.a_accel_deg_s2 = 2000.0;
+        cfg.machine.b_accel_deg_s2 = 2000.0;
+        cfg.machine.orientation_smoothing_window_mm = 0.0;
+        cfg.machine.bed_tilt_rate_model = crate::config::BedTiltRateModel::ThreePointMaxwell;
+        cfg.machine.maxwell_coupling = crate::config::MaxwellCouplingConfig::voron_trident_250();
+        cfg.machine.maxwell_coupling.max_z_speed_mms = 50.0;
+        cfg.machine.maxwell_coupling.max_z_accel_mms2 = 500.0;
+        cfg.machine.maxwell_coupling.z_junction_scv_mms = 2.0;
+
+        // Straight +X path with a sharp tilt reversal at x = 0:
+        // (-8 -> 0) ramps roll 0° -> +12°, (0 -> +8) ramps roll +12° -> -12°
+        let make_tilting_pt = |x: f32, ry_deg: f32| -> ToolpathPoint {
+            let n = cfg.machine.ab_deg_to_nozzle_axis(0.0, ry_deg);
+            ToolpathPoint {
+                x,
+                y: 0.0,
+                z: 2.0,
+                nx: n.x,
+                ny: n.y,
+                nz: n.z,
+                width_mm: 0.40,
+                height_mm: 0.20,
+                tool_iso_angle_deg: 0.0,
+                uses_surface_normal: true,
+                sdf_mm: -1.0,
+            }
+        };
+        let raw = ObjectToolpathsResult {
+            valid: true,
+            total_path_count: 1,
+            outer_wall_count: 1,
+            layers: vec![LayerToolpaths {
+                layer_index: 0,
+                branch_id: 0,
+                isovalue: 2.0,
+                paths: vec![ExtrusionPath {
+                    feature_kind: 0,
+                    wall_index: 0,
+                    is_closed: false,
+                    filament_slot: 0,
+                    total_length_mm: 16.0,
+                    mean_width_mm: 0.40,
+                    points: vec![
+                        make_tilting_pt(-8.0, 0.0),
+                        make_tilting_pt(0.0, 12.0),
+                        make_tilting_pt(8.0, -12.0),
+                    ],
+                }],
+            }],
+            ..Default::default()
+        };
+
+        let center_res =
+            plan_and_emit_gcode_for_object("Center", 1, &raw, Transform::IDENTITY, &cfg);
+        let corner_tf = Transform::from_xyz(110.0, 110.0, 0.0);
+        let corner_res = plan_and_emit_gcode_for_object("Corner", 2, &raw, corner_tf, &cfg);
+
+        assert!(center_res.kinematics_limits.active_maxwell);
+        assert!(corner_res.kinematics_limits.active_maxwell);
+        assert!(
+            corner_res.kinematics_limits.max_actuator_z_speed_mms <= 50.05,
+            "Z actuator speed must not exceed 50 mm/s, got {:.2}",
+            corner_res.kinematics_limits.max_actuator_z_speed_mms
+        );
+        assert!(
+            corner_res.max_speed_mms < center_res.max_speed_mms * 0.75,
+            "Corner linear speed ({:.2}) must be substantially lower than center ({:.2})",
+            corner_res.max_speed_mms,
+            center_res.max_speed_mms
+        );
+        assert!(
+            corner_res.min_accel_mms2 < center_res.min_accel_mms2,
+            "Corner linear accel ({:.1}) must be lower than center ({:.1})",
+            corner_res.min_accel_mms2,
+            center_res.min_accel_mms2
+        );
+        assert!(
+            corner_res.kinematics_limits.z_junction_throttled_count > 0,
+            "Sharp tilt slope reversal must trigger Maxwell Z-junction braking"
+        );
+
+        // Compare against gcode_origin_at_bed_center = true: must yield identical Maxwell speeds & limits
+        let mut cfg_origin_center = cfg.clone();
+        cfg_origin_center.gcode.gcode_origin_at_bed_center = true;
+        let corner_origin_center = plan_and_emit_gcode_for_object(
+            "CornerCenterOrigin",
+            5,
+            &raw,
+            corner_tf,
+            &cfg_origin_center,
+        );
+        assert!((corner_origin_center.max_speed_mms - corner_res.max_speed_mms).abs() < 1.0e-3);
+        let a = &corner_origin_center.kinematics_limits;
+        let b = &corner_res.kinematics_limits;
+        assert_eq!(a.active_maxwell, b.active_maxwell);
+        assert!((a.max_actuator_z_speed_mms - b.max_actuator_z_speed_mms).abs() < 1.0e-3);
+        assert!((a.min_actuator_z_mm - b.min_actuator_z_mm).abs() < 1.0e-3);
+        assert!((a.max_actuator_z_mm - b.max_actuator_z_mm).abs() < 1.0e-3);
+        assert!((a.min_rail_margin_mm - b.min_rail_margin_mm).abs() < 1.0e-3);
+        assert!((a.max_compound_tilt_deg - b.max_compound_tilt_deg).abs() < 1.0e-3);
+        assert_eq!(a.z_speed_throttled_segments, b.z_speed_throttled_segments);
+        assert_eq!(a.z_accel_throttled_segments, b.z_accel_throttled_segments);
+        assert_eq!(a.z_junction_throttled_count, b.z_junction_throttled_count);
+
+        // Compare against DirectAngular mode: unaffected by bed location
+        cfg.machine.bed_tilt_rate_model = crate::config::BedTiltRateModel::DirectAngular;
+        let center_dir =
+            plan_and_emit_gcode_for_object("CenterDirect", 3, &raw, Transform::IDENTITY, &cfg);
+        let corner_dir =
+            plan_and_emit_gcode_for_object("CornerDirect", 4, &raw, corner_tf, &cfg);
+        assert!(!center_dir.kinematics_limits.active_maxwell);
+        assert!((center_dir.max_speed_mms - corner_dir.max_speed_mms).abs() < 1.0e-3);
     }
 }
