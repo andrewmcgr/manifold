@@ -951,6 +951,7 @@ pub struct SurfacePanelMeshEntity {
 struct CachedSurfacePanelGpu {
     entity: Entity,
     mesh_handle: Handle<Mesh>,
+    content_sig: u64,
 }
 
 /// Resource managing 3D surface-mounted labels and interactive surface widgets,
@@ -969,6 +970,8 @@ pub struct SurfaceUiState {
     font_atlas_image: Option<Handle<Image>>,
     font_atlas_material: Option<Handle<StandardMaterial>>,
     font_atlas_signature: (usize, usize, u64),
+    last_panels_text_sig: u64,
+    last_atlas_quick_key: ([usize; 2], u32),
     panel_gpu_cache: HashMap<u64, CachedSurfacePanelGpu>,
 }
 
@@ -1712,12 +1715,160 @@ fn prewarm_panel_glyphs_in_font_atlas(ctx: &egui::Context, panels: &[SurfacePane
     });
 }
 
-/// Computes a full-coverage signature `(width, height, checksum)` of the `egui` font atlas image.
-/// Unlike sparse strided sampling (which misses individual newly rasterized glyphs in an existing
-/// atlas row), this hashes the index and value of every non-zero texel in `f.image().pixels`.
+fn hash_panel_widget_text<H: std::hash::Hasher>(panel: &SurfacePanel3d, h: &mut H) {
+    use std::hash::Hash;
+    panel.id.hash(h);
+    panel.widgets.len().hash(h);
+    for w in &panel.widgets {
+        w.id.hash(h);
+        match &w.kind {
+            SurfaceWidgetKind::Label {
+                text, monospace, ..
+            } => {
+                0u8.hash(h);
+                text.hash(h);
+                monospace.hash(h);
+            }
+            SurfaceWidgetKind::Button { icon, text, .. } => {
+                1u8.hash(h);
+                icon.hash(h);
+                text.hash(h);
+            }
+            SurfaceWidgetKind::Toggle { label, value, .. } => {
+                2u8.hash(h);
+                label.hash(h);
+                value.hash(h);
+            }
+            SurfaceWidgetKind::Slider {
+                label,
+                value,
+                suffix,
+                ..
+            } => {
+                3u8.hash(h);
+                label.hash(h);
+                suffix.hash(h);
+                // Display formats with 2 decimals, so hash rounded centi-units
+                ((value * 100.0).round() as i64).hash(h);
+            }
+        }
+    }
+}
+
+fn compute_panels_text_signature(panels: &[SurfacePanel3d]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    panels.len().hash(&mut h);
+    for panel in panels {
+        hash_panel_widget_text(panel, &mut h);
+    }
+    h.finish()
+}
+
+fn compute_surface_panel_signature(
+    panel: &SurfacePanel3d,
+    world_frame: &SurfaceFrame3d,
+    hovered_w_id: Option<u64>,
+    atlas_sig: (usize, usize, u64),
+) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    panel.id.hash(&mut h);
+    panel.mm_per_point.to_bits().hash(&mut h);
+    panel.bg_color.to_array().hash(&mut h);
+    panel.border_color.to_array().hash(&mut h);
+    panel.rounding_pt.to_bits().hash(&mut h);
+    panel.padding_pt.x.to_bits().hash(&mut h);
+    panel.padding_pt.y.to_bits().hash(&mut h);
+    panel.panel_rect_pt.min.x.to_bits().hash(&mut h);
+    panel.panel_rect_pt.min.y.to_bits().hash(&mut h);
+    panel.panel_rect_pt.max.x.to_bits().hash(&mut h);
+    panel.panel_rect_pt.max.y.to_bits().hash(&mut h);
+    for v in [
+        world_frame.origin.x,
+        world_frame.origin.y,
+        world_frame.origin.z,
+        world_frame.u_axis.x,
+        world_frame.u_axis.y,
+        world_frame.u_axis.z,
+        world_frame.v_axis.x,
+        world_frame.v_axis.y,
+        world_frame.v_axis.z,
+        world_frame.normal.x,
+        world_frame.normal.y,
+        world_frame.normal.z,
+        world_frame.elevation_mm,
+    ] {
+        v.to_bits().hash(&mut h);
+    }
+    hovered_w_id.hash(&mut h);
+    atlas_sig.hash(&mut h);
+    for w in &panel.widgets {
+        w.id.hash(&mut h);
+        w.rect_pt.min.x.to_bits().hash(&mut h);
+        w.rect_pt.min.y.to_bits().hash(&mut h);
+        w.rect_pt.max.x.to_bits().hash(&mut h);
+        w.rect_pt.max.y.to_bits().hash(&mut h);
+        match &w.kind {
+            SurfaceWidgetKind::Label {
+                text,
+                color,
+                monospace,
+            } => {
+                0u8.hash(&mut h);
+                text.hash(&mut h);
+                color.to_array().hash(&mut h);
+                monospace.hash(&mut h);
+            }
+            SurfaceWidgetKind::Button {
+                icon,
+                text,
+                selected,
+                text_color,
+                fill_color,
+                border_color,
+                ..
+            } => {
+                1u8.hash(&mut h);
+                icon.hash(&mut h);
+                text.hash(&mut h);
+                selected.hash(&mut h);
+                text_color.to_array().hash(&mut h);
+                fill_color.to_array().hash(&mut h);
+                border_color.to_array().hash(&mut h);
+            }
+            SurfaceWidgetKind::Toggle { label, value, .. } => {
+                2u8.hash(&mut h);
+                label.hash(&mut h);
+                value.hash(&mut h);
+            }
+            SurfaceWidgetKind::Slider {
+                label,
+                value,
+                min,
+                max,
+                suffix,
+                ..
+            } => {
+                3u8.hash(&mut h);
+                label.hash(&mut h);
+                value.to_bits().hash(&mut h);
+                min.to_bits().hash(&mut h);
+                max.to_bits().hash(&mut h);
+                suffix.hash(&mut h);
+            }
+        }
+    }
+    h.finish()
+}
+
+/// Computes a full-coverage signature `(width, height, checksum)` of the `egui` font atlas image
+/// via zero-copy lock on `TextureAtlas`, avoiding cloning the full `Vec<f32>` image each call.
 fn compute_egui_font_atlas_signature(ctx: &egui::Context) -> (usize, usize, u64) {
     ctx.fonts(|f| {
-        let img = f.image();
+        let atlas = f.texture_atlas();
+        let guard = atlas.lock();
+        let img = guard.image();
         let w = img.width();
         let h = img.height();
         let mut hash = ((w as u64) << 32) ^ (h as u64) ^ 0x9E37_79B9_7F4A_7C15;
@@ -1911,7 +2062,7 @@ pub fn sync_and_interact_surface_ui_system(
         None
     };
 
-    if mouse_buttons.just_released(MouseButton::Left) {
+    if mouse_buttons.just_released(MouseButton::Left) && surface_ui.active_slider_drag.is_some() {
         surface_ui.active_slider_drag = None;
     }
 
@@ -1942,27 +2093,13 @@ pub fn sync_and_interact_surface_ui_system(
         }
     }
 
-    // Find closest unoccluded 3D surface widget under the cursor ray
-    surface_ui.hovered_widget = None;
+    // Find closest unoccluded 3D surface widget under the cursor ray.
+    // Raycast panel planes first; only raycast full 3D object meshes if at least one widget is hit.
+    let mut new_hovered_widget: Option<(u64, u64)> = None;
     let mut hovered_action: Option<(u64, u64, SurfaceWidgetAction, Option<(f32, f32, egui::Rect, egui::Pos2)>)> = None;
 
     if let Some(ray) = cursor_ray {
-        // Compute closest 3D object mesh intersection distance so occluded surface widgets behind
-        // an object do not capture hover/clicks
-        let mut closest_obj_dist = f32::INFINITY;
-        for obj in plate
-            .objects
-            .iter()
-            .filter(|o| o.visible && o.plate_index == plate.active_plate_index)
-        {
-            if let Ok((obj_tf, _)) = object_transforms.get(obj.entity) {
-                if let Some(d) = obj.raycast_mesh(obj_tf, ray) {
-                    closest_obj_dist = closest_obj_dist.min(d);
-                }
-            }
-        }
-
-        let mut best_panel_t = f32::INFINITY;
+        let mut candidate_hits = Vec::new();
         for panel in &panels {
             let Some(world_frame) = panel.anchor.resolve_world_frame(&plate, &object_transforms) else {
                 continue;
@@ -1970,14 +2107,34 @@ pub fn sync_and_interact_surface_ui_system(
             let Some((ray_t, uv_mm)) = world_frame.ray_intersect_local_uv(ray) else {
                 continue;
             };
-            // Allow a small tolerance (1.5 mm) so widgets mounted directly on an object's surface patch
-            // are not self-occluded by the host triangle they sit on.
-            if ray_t > closest_obj_dist + 1.5 || ray_t >= best_panel_t {
-                continue;
-            }
             if let Some(widget) = panel.hit_test_widget(uv_mm) {
+                candidate_hits.push((ray_t, uv_mm, panel, widget));
+            }
+        }
+
+        if !candidate_hits.is_empty() {
+            let mut closest_obj_dist = f32::INFINITY;
+            for obj in plate
+                .objects
+                .iter()
+                .filter(|o| o.visible && o.plate_index == plate.active_plate_index)
+            {
+                if let Ok((obj_tf, _)) = object_transforms.get(obj.entity) {
+                    if let Some(d) = obj.raycast_mesh(obj_tf, ray) {
+                        closest_obj_dist = closest_obj_dist.min(d);
+                    }
+                }
+            }
+
+            let mut best_panel_t = f32::INFINITY;
+            for (ray_t, uv_mm, panel, widget) in candidate_hits {
+                // Allow a small tolerance (1.5 mm) so widgets mounted directly on an object's surface patch
+                // are not self-occluded by the host triangle they sit on.
+                if ray_t > closest_obj_dist + 1.5 || ray_t >= best_panel_t {
+                    continue;
+                }
                 best_panel_t = ray_t;
-                surface_ui.hovered_widget = Some((panel.id, widget.id));
+                new_hovered_widget = Some((panel.id, widget.id));
                 let pt = panel.uv_mm_to_panel_pt(uv_mm);
                 match widget.kind {
                     SurfaceWidgetKind::Button { action, .. }
@@ -1987,13 +2144,20 @@ pub fn sync_and_interact_surface_ui_system(
                     SurfaceWidgetKind::Slider {
                         min, max, action, ..
                     } => {
-                        hovered_action =
-                            Some((panel.id, widget.id, action, Some((min, max, widget.rect_pt, pt))));
+                        hovered_action = Some((
+                            panel.id,
+                            widget.id,
+                            action,
+                            Some((min, max, widget.rect_pt, pt)),
+                        ));
                     }
                     SurfaceWidgetKind::Label { .. } => {}
                 }
             }
         }
+    }
+    if surface_ui.hovered_widget != new_hovered_widget {
+        surface_ui.hovered_widget = new_hovered_widget;
     }
 
     if mouse_buttons.just_pressed(MouseButton::Left) {
@@ -2020,27 +2184,69 @@ pub fn sync_and_interact_surface_ui_system(
         }
     }
 
-    // 3. Pre-warm all panel glyphs into the egui font atlas, synchronize 3D Bevy meshes for all
-    //    active panels, and upload the updated font atlas texture so newly added characters are
-    //    never missing from 3D object labels.
-    prewarm_panel_glyphs_in_font_atlas(ctx, &panels);
-    let mat_handle =
-        sync_egui_font_atlas_material(ctx, &mut surface_ui, &mut images, &mut materials);
-    let hovered_pair = surface_ui.hovered_widget;
+    if panels.is_empty() {
+        if !surface_ui.panel_gpu_cache.is_empty() {
+            let stale: Vec<CachedSurfacePanelGpu> =
+                surface_ui.panel_gpu_cache.drain().map(|(_, v)| v).collect();
+            for cached in stale {
+                commands.entity(cached.entity).despawn();
+                meshes.remove(&cached.mesh_handle);
+            }
+        }
+        if !surface_ui.panels.is_empty() {
+            surface_ui.panels.clear();
+        }
+        return;
+    }
 
+    // 3. Pre-warm all panel glyphs into the egui font atlas and sync the atlas texture only when
+    //    panel texts or atlas dimensions/fill ratio changed.
+    let panels_text_sig = compute_panels_text_signature(&panels);
+    let quick_atlas_key = ctx.fonts(|f| (f.font_image_size(), f.font_atlas_fill_ratio().to_bits()));
+    let mat_handle = if surface_ui.font_atlas_material.is_none()
+        || panels_text_sig != surface_ui.last_panels_text_sig
+        || quick_atlas_key != surface_ui.last_atlas_quick_key
+    {
+        prewarm_panel_glyphs_in_font_atlas(ctx, &panels);
+        let h = sync_egui_font_atlas_material(ctx, &mut surface_ui, &mut images, &mut materials);
+        surface_ui.last_panels_text_sig = panels_text_sig;
+        surface_ui.last_atlas_quick_key = ctx.fonts(|f| (f.font_image_size(), f.font_atlas_fill_ratio().to_bits()));
+        h
+    } else {
+        surface_ui
+            .font_atlas_material
+            .clone()
+            .unwrap_or_default()
+    };
+
+    let hovered_pair = surface_ui.hovered_widget;
     let mut active_ids = std::collections::HashSet::with_capacity(panels.len());
+    let mut any_panel_tessellated = false;
     for panel in &panels {
         let Some(world_frame) = panel.anchor.resolve_world_frame(&plate, &object_transforms) else {
             continue;
         };
         active_ids.insert(panel.id);
         let hovered_w_id = hovered_pair.and_then(|(pid, wid)| (pid == panel.id).then_some(wid));
-        let bevy_mesh =
-            tessellate_surface_panel_to_bevy_mesh(ctx, panel, &world_frame, hovered_w_id);
+        let panel_sig = compute_surface_panel_signature(
+            panel,
+            &world_frame,
+            hovered_w_id,
+            surface_ui.font_atlas_signature,
+        );
 
-        if let Some(cached) = surface_ui.panel_gpu_cache.get(&panel.id) {
+        if let Some(cached) = surface_ui.panel_gpu_cache.get_mut(&panel.id) {
+            if cached.content_sig == panel_sig {
+                continue;
+            }
+            let bevy_mesh =
+                tessellate_surface_panel_to_bevy_mesh(ctx, panel, &world_frame, hovered_w_id);
             meshes.insert(&cached.mesh_handle, bevy_mesh);
+            cached.content_sig = panel_sig;
+            any_panel_tessellated = true;
         } else {
+            let bevy_mesh =
+                tessellate_surface_panel_to_bevy_mesh(ctx, panel, &world_frame, hovered_w_id);
             let mesh_h = meshes.add(bevy_mesh);
             let entity = commands
                 .spawn((
@@ -2057,12 +2263,18 @@ pub fn sync_and_interact_surface_ui_system(
                 CachedSurfacePanelGpu {
                     entity,
                     mesh_handle: mesh_h,
+                    content_sig: panel_sig,
                 },
             );
+            any_panel_tessellated = true;
         }
     }
-    // Re-sync in case tessellation itself touched the font atlas
-    let _ = sync_egui_font_atlas_material(ctx, &mut surface_ui, &mut images, &mut materials);
+    // Re-sync only if tessellation ran and may have rasterized additional glyphs
+    if any_panel_tessellated {
+        let _ = sync_egui_font_atlas_material(ctx, &mut surface_ui, &mut images, &mut materials);
+        surface_ui.last_atlas_quick_key =
+            ctx.fonts(|f| (f.font_image_size(), f.font_atlas_fill_ratio().to_bits()));
+    }
 
     let stale_ids: Vec<u64> = surface_ui
         .panel_gpu_cache
@@ -2442,6 +2654,56 @@ mod tests {
             elevated_glyph_tri_count >= expected_visible_chars * 2,
             "Expected at least {} elevated glyph triangles above background z={bg_z:.4}, got {elevated_glyph_tri_count}",
             expected_visible_chars * 2
+        );
+    }
+
+    #[test]
+    fn test_surface_panel_signature_stability_and_sensitivity() {
+        let ctx = egui::Context::default();
+        let _ = ctx.run(Default::default(), |_ctx| {});
+        let poly = [[-15.0, -15.0], [15.0, -15.0], [15.0, 15.0], [-15.0, 15.0]];
+        let panel = build_object_plate_label_panel(
+            &ctx,
+            1,
+            "TestPart".to_string(),
+            &poly,
+            [0.0, 0.0],
+            true,
+            ToolMode::Select,
+        );
+        let frame = SurfaceFrame3d::build_plate_at(Vec2::new(0.0, -25.0));
+        let atlas_sig = (256, 256, 0x1234_5678);
+
+        let base = compute_surface_panel_signature(&panel, &frame, None, atlas_sig);
+        let repeat = compute_surface_panel_signature(&panel, &frame, None, atlas_sig);
+        assert_eq!(base, repeat);
+
+        let moved_frame = SurfaceFrame3d::build_plate_at(Vec2::new(1.0, -25.0));
+        assert_ne!(
+            base,
+            compute_surface_panel_signature(&panel, &moved_frame, None, atlas_sig)
+        );
+        assert_ne!(
+            base,
+            compute_surface_panel_signature(&panel, &frame, Some(1), atlas_sig)
+        );
+        assert_ne!(
+            base,
+            compute_surface_panel_signature(&panel, &frame, None, (256, 256, 0x9999))
+        );
+
+        let panel_other_tool = build_object_plate_label_panel(
+            &ctx,
+            1,
+            "TestPart".to_string(),
+            &poly,
+            [0.0, 0.0],
+            true,
+            ToolMode::MoveOnBed,
+        );
+        assert_ne!(
+            base,
+            compute_surface_panel_signature(&panel_other_tool, &frame, None, atlas_sig)
         );
     }
 }

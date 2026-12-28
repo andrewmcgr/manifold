@@ -3990,6 +3990,25 @@ impl SlicerConfig {
 
     /// Updates `eikonal.voxel_size_mm` from the active tool's `nozzle_diameter_mm` and
     /// `slicing.layer_height.target_mm` when `eikonal.auto_voxel_size` is enabled.
+    /// Returns `true` when `sync_auto_voxel_size` would modify `eikonal.voxel_size_mm` or
+    /// `eikonal.coarse_grid_ratio`, allowing callers to avoid dirtying `ResMut<SlicerConfig>` every frame.
+    pub fn needs_auto_voxel_sync(&self) -> bool {
+        if self.eikonal.auto_voxel_size {
+            let nozzle_mm = self
+                .active_tool()
+                .map(|t| t.nozzle_diameter_mm)
+                .unwrap_or(0.40);
+            let target = compute_auto_fine_voxel_size_mm(
+                nozzle_mm,
+                self.slicing.layer_height.target_mm,
+            );
+            if (self.eikonal.voxel_size_mm - target).abs() > 1.0e-6 {
+                return true;
+            }
+        }
+        self.eikonal.coarse_grid_ratio != self.eikonal.coarse_grid_ratio.clamp(2, 8)
+    }
+
     pub fn sync_auto_voxel_size(&mut self) {
         if self.eikonal.auto_voxel_size {
             let nozzle_mm = self

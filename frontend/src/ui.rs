@@ -2241,22 +2241,42 @@ pub fn ui_workspace_system(
         Without<CadObjectEntity>,
     >,
 ) {
-    plate.ui_hovered_surface_hint_patch = None;
-    plate.ui_hovered_point_hint_id = None;
-    vis_state.highlighted_selected_layer = None;
-    config.sync_auto_voxel_size();
+    if plate.ui_hovered_surface_hint_patch.is_some() {
+        plate.ui_hovered_surface_hint_patch = None;
+    }
+    if plate.ui_hovered_point_hint_id.is_some() {
+        plate.ui_hovered_point_hint_id = None;
+    }
+    if vis_state.highlighted_selected_layer.is_some() {
+        vis_state.highlighted_selected_layer = None;
+    }
+    if config.needs_auto_voxel_sync() {
+        config.sync_auto_voxel_size();
+    }
     let Some(ctx) = contexts.try_ctx_mut() else {
         return;
     };
-    vis_state.ui_pointer_down = ctx.is_using_pointer();
+    let pointer_down = ctx.is_using_pointer();
+    if vis_state.ui_pointer_down != pointer_down {
+        vis_state.ui_pointer_down = pointer_down;
+    }
 
     let is_io_busy = plate.pending_load_task.is_some() || plate.pending_save_task.is_some();
     let is_computing = vis_state.is_busy();
     let has_eikonal = vis_state.available_fields.iter().any(|f| f == "eikonal");
 
-    for obj in &mut plate.objects {
-        if let Ok((t, _)) = object_transforms.get(obj.entity) {
-            obj.cached_rotation = t.rotation;
+    let needs_rot_cache_update = plate.objects.iter().any(|obj| {
+        object_transforms
+            .get(obj.entity)
+            .is_ok_and(|(t, _)| obj.cached_rotation != t.rotation)
+    });
+    if needs_rot_cache_update {
+        for obj in &mut plate.objects {
+            if let Ok((t, _)) = object_transforms.get(obj.entity) {
+                if obj.cached_rotation != t.rotation {
+                    obj.cached_rotation = t.rotation;
+                }
+            }
         }
     }
 
@@ -2788,7 +2808,8 @@ pub fn ui_workspace_system(
                 }
 
                 if let Some((frac, stage)) = vis_state.active_progress() {
-                    ui.ctx().request_repaint();
+                    ui.ctx()
+                        .request_repaint_after(std::time::Duration::from_millis(50));
                     ui.add(
                         egui::ProgressBar::new(frac.clamp(0.0, 1.0))
                             .desired_width(210.0)
@@ -4616,7 +4637,8 @@ fn render_moonraker_toolbar_status_strip(
     let proto_label = config.network.protocol.short_label();
     ui.label(egui::RichText::new("Printer:").strong());
     if let Some(snap) = moonraker_state.active_upload_progress() {
-        ui.ctx().request_repaint();
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(50));
         ui.label(
             egui::RichText::new("[Uploading]")
                 .strong()
@@ -4696,7 +4718,8 @@ fn render_moonraker_toolbar_status_strip(
             }
             None => {
                 if moonraker_state.pending_status_task.is_some() {
-                    ui.ctx().request_repaint();
+                    ui.ctx()
+                        .request_repaint_after(std::time::Duration::from_millis(50));
                     ui.spinner();
                     ui.small(egui::RichText::new("Polling...").color(egui::Color32::GRAY));
                 } else {
@@ -5984,7 +6007,8 @@ fn render_printer_config_tab(
                 }
             }
             if is_testing {
-                ui.ctx().request_repaint();
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_millis(50));
                 ui.spinner();
             }
         });
@@ -6012,7 +6036,8 @@ fn render_printer_config_tab(
         }
 
         if let Some(snap) = moonraker_state.active_upload_progress() {
-            ui.ctx().request_repaint();
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(50));
             ui.horizontal(|ui| {
                 ui.spinner();
                 ui.small(

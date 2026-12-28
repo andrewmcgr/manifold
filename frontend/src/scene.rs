@@ -1816,10 +1816,18 @@ pub fn viewport_interaction_system(
     if ctx.wants_pointer_input() || ctx.is_pointer_over_area() || surface_ui.is_interacting() {
         mouse_motion.clear();
         mouse_wheel.clear();
-        plate.hovered_hull_face = None;
-        plate.hovered_surface_patch = None;
-        plate.hovered_point_preview = None;
-        plate.hovered_purge_tower = false;
+        if plate.hovered_hull_face.is_some() {
+            plate.hovered_hull_face = None;
+        }
+        if plate.hovered_surface_patch.is_some() {
+            plate.hovered_surface_patch = None;
+        }
+        if plate.hovered_point_preview.is_some() {
+            plate.hovered_point_preview = None;
+        }
+        if plate.hovered_purge_tower {
+            plate.hovered_purge_tower = false;
+        }
         if mouse_buttons.just_released(MouseButton::Left) {
             plate.is_dragging_object = false;
             plate.is_dragging_point_hint_dir = false;
@@ -1875,10 +1883,18 @@ pub fn viewport_interaction_system(
     };
 
     // 1. Update hover states for `PlaceOnFace`, `SurfaceHint*`, `PointHint`, and the Prime / Purge Tower
-    plate.hovered_hull_face = None;
-    plate.hovered_surface_patch = None;
-    plate.hovered_point_preview = None;
-    plate.hovered_purge_tower = false;
+    if plate.hovered_hull_face.is_some() {
+        plate.hovered_hull_face = None;
+    }
+    if plate.hovered_surface_patch.is_some() {
+        plate.hovered_surface_patch = None;
+    }
+    if plate.hovered_point_preview.is_some() {
+        plate.hovered_point_preview = None;
+    }
+    if plate.hovered_purge_tower {
+        plate.hovered_purge_tower = false;
+    }
 
     if let (Some(ray), Some(([tcx, tcy], [tw, td]))) = (cursor_ray, current_tower_footprint) {
         if matches!(plate.tool_mode, ToolMode::Select | ToolMode::MoveOnBed) {

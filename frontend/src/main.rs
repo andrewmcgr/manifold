@@ -15,9 +15,13 @@ pub mod scene;
 pub mod surface_ui;
 pub mod ui;
 
+use std::time::Duration;
+
 use bevy::prelude::*;
 use bevy::render::renderer::RenderDevice;
 use bevy::tasks::IoTaskPool;
+use bevy::window::RequestRedraw;
+use bevy::winit::{UpdateMode, WinitSettings};
 use bevy_egui::{egui, EguiContexts, EguiPlugin};
 use bridge::ffi::RenderVertex;
 use field_vis::{
@@ -99,6 +103,10 @@ fn main() {
         }))
         .add_plugins(EguiPlugin)
         .add_plugins(bevy_obj::ObjPlugin)
+        .insert_resource(WinitSettings {
+            focused_mode: UpdateMode::reactive_low_power(Duration::from_secs(60)),
+            unfocused_mode: UpdateMode::reactive_low_power(Duration::from_secs(60)),
+        })
         .insert_resource(ClearColor(Color::srgb(0.11, 0.12, 0.15)))
         .insert_resource(AmbientLight {
             color: Color::WHITE,
@@ -130,10 +138,104 @@ fn main() {
                 sync_viewport_pbr_quality_system,
                 update_selection_materials_system,
                 draw_viewport_gizmos_system,
+                sync_winit_update_mode_system,
             )
                 .chain(),
         )
         .run();
+}
+
+/// Computes the reactive [`WinitSettings`] event-loop cadence from active background tasks,
+/// pointer drags, and optional periodic printer status polling so the GUI consumes near-zero CPU
+/// when idle without delaying background task completion or active interactions.
+pub fn compute_desired_winit_settings(
+    any_async_task_active: bool,
+    any_pointer_drag_active: bool,
+    periodic_poll_interval: Option<Duration>,
+) -> WinitSettings {
+    if any_async_task_active {
+        let focused_mode = if any_pointer_drag_active {
+            UpdateMode::reactive(Duration::from_millis(50))
+        } else {
+            UpdateMode::reactive_low_power(Duration::from_millis(50))
+        };
+        // Keep unfocused polling responsive (100 ms) so background slicing, uploads, and
+        // OS file dialogs that temporarily unfocus the window finish without stalling.
+        return WinitSettings {
+            focused_mode,
+            unfocused_mode: UpdateMode::reactive_low_power(Duration::from_millis(100)),
+        };
+    }
+
+    if let Some(poll_wait) = periodic_poll_interval {
+        let clamped = poll_wait.clamp(Duration::from_secs(1), Duration::from_secs(60));
+        let focused_mode = if any_pointer_drag_active {
+            UpdateMode::reactive(clamped)
+        } else {
+            UpdateMode::reactive_low_power(clamped)
+        };
+        return WinitSettings {
+            focused_mode,
+            unfocused_mode: UpdateMode::reactive_low_power(clamped.max(Duration::from_secs(5))),
+        };
+    }
+
+    let focused_mode = if any_pointer_drag_active {
+        UpdateMode::reactive(Duration::from_secs(5))
+    } else {
+        UpdateMode::reactive_low_power(Duration::from_secs(60))
+    };
+    WinitSettings {
+        focused_mode,
+        unfocused_mode: UpdateMode::reactive_low_power(Duration::from_secs(60)),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sync_winit_update_mode_system(
+    plate: Res<BuildPlateState>,
+    config: Res<config::SlicerConfig>,
+    vis_state: Res<FieldVisualizationState>,
+    moonraker_state: Res<moonraker::MoonrakerUiState>,
+    surface_ui: Res<surface_ui::SurfaceUiState>,
+    mouse_buttons: Res<ButtonInput<MouseButton>>,
+    mut winit_settings: ResMut<WinitSettings>,
+    mut redraw_events: EventWriter<RequestRedraw>,
+    mut was_busy: Local<bool>,
+) {
+    let any_async_task_active = plate.pending_load_task.is_some()
+        || plate.pending_save_task.is_some()
+        || vis_state.is_busy()
+        || moonraker_state.pending_status_task.is_some()
+        || moonraker_state.pending_test_task.is_some()
+        || moonraker_state.pending_upload_task.is_some()
+        || moonraker_state.pending_cert_pick_task.is_some();
+
+    let any_pointer_drag_active = plate.is_dragging_object
+        || plate.is_dragging_point_hint_dir
+        || plate.is_dragging_purge_tower
+        || surface_ui.active_slider_drag.is_some()
+        || mouse_buttons.get_pressed().next().is_some();
+
+    let periodic_poll_interval = (config.network.is_configured()
+        && config.network.enable_status_polling)
+        .then(|| Duration::from_secs_f32(config.network.poll_interval_s.clamp(1.0, 60.0)));
+
+    let desired = compute_desired_winit_settings(
+        any_async_task_active,
+        any_pointer_drag_active,
+        periodic_poll_interval,
+    );
+    if winit_settings.focused_mode != desired.focused_mode
+        || winit_settings.unfocused_mode != desired.unfocused_mode
+    {
+        *winit_settings = desired;
+    }
+
+    if *was_busy && !any_async_task_active {
+        redraw_events.send(RequestRedraw);
+    }
+    *was_busy = any_async_task_active;
 }
 
 /// Registers system mathematical and technical symbol fallback fonts into `egui`
@@ -425,5 +527,46 @@ mod tests {
         // Verify outer corner (0, 0) is transparent and center (128, 128) is opaque
         assert_eq!(rgba[3], 0);
         assert_eq!(rgba[(128 * 256 + 128) * 4 + 3], 255);
+    }
+
+    #[test]
+    fn test_compute_desired_winit_settings_idle_polling_and_active_tasks() {
+        let idle = compute_desired_winit_settings(false, false, None);
+        assert_eq!(
+            idle.focused_mode,
+            UpdateMode::reactive_low_power(Duration::from_secs(60))
+        );
+        assert_eq!(
+            idle.unfocused_mode,
+            UpdateMode::reactive_low_power(Duration::from_secs(60))
+        );
+
+        let dragging = compute_desired_winit_settings(false, true, None);
+        assert_eq!(dragging.focused_mode, UpdateMode::reactive(Duration::from_secs(5)));
+        assert_eq!(
+            dragging.unfocused_mode,
+            UpdateMode::reactive_low_power(Duration::from_secs(60))
+        );
+
+        let polling_fast =
+            compute_desired_winit_settings(false, false, Some(Duration::from_secs(2)));
+        assert_eq!(
+            polling_fast.focused_mode,
+            UpdateMode::reactive_low_power(Duration::from_secs(2))
+        );
+        assert_eq!(
+            polling_fast.unfocused_mode,
+            UpdateMode::reactive_low_power(Duration::from_secs(5))
+        );
+
+        let busy = compute_desired_winit_settings(true, false, Some(Duration::from_secs(2)));
+        assert_eq!(
+            busy.focused_mode,
+            UpdateMode::reactive_low_power(Duration::from_millis(50))
+        );
+        assert_eq!(
+            busy.unfocused_mode,
+            UpdateMode::reactive_low_power(Duration::from_millis(100))
+        );
     }
 }
