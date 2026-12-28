@@ -1,5 +1,6 @@
 #include "path_generator.h"
 #include "eikonal_solver.h"
+#include "exact_mesh_sdf.h"
 
 #include <algorithm>
 #include <array>
@@ -2790,7 +2791,8 @@ ObjectToolpathsResult generateShellToolpathsForLayers(
     const openvdb::FloatGrid* filamentSlotGrid,
     const openvdb::FloatGrid* coarseFilamentSlotGrid,
     bool bedTiltsWithRotaryAxes,
-    const openvdb::Vec3SGrid* skinToolAxisGrid)
+    const openvdb::Vec3SGrid* skinToolAxisGrid,
+    const ExactMeshSdf* exactSdf)
 {
     ObjectToolpathsResult result{};
     result.valid = false;
@@ -3056,12 +3058,30 @@ ObjectToolpathsResult generateShellToolpathsForLayers(
             }
 
             auto sampleSdf = [&](const Vec3f& p) -> float {
+                if (exactSdf != nullptr && !exactSdf->empty()) {
+                    return exactSdf->signedDistance(p.x, p.y, p.z);
+                }
                 const openvdb::Vec3d wp(p.x, p.y, p.z);
                 const float fineSdf = sdfSampler.wsSample(wp);
                 if (cSdfSamplerPtr != nullptr && fineSdf <= fineShellCutoff) {
                     return cSdfSamplerPtr->wsSample(wp);
                 }
                 return fineSdf;
+            };
+
+            auto sampleSdfNormal = [&](const Vec3f& q, const Vec3f& fallback, float h) -> Vec3f {
+                if (exactSdf != nullptr && !exactSdf->empty()) {
+                    const ExactSdfHit hit = exactSdf->query(q.x, q.y, q.z);
+                    if (hit.valid) {
+                        return normalize3(
+                            {hit.outwardNormal[0], hit.outwardNormal[1], hit.outwardNormal[2]},
+                            fallback);
+                    }
+                }
+                const float gx = sampleSdf({q.x + h, q.y, q.z}) - sampleSdf({q.x - h, q.y, q.z});
+                const float gy = sampleSdf({q.x, q.y + h, q.z}) - sampleSdf({q.x, q.y - h, q.z});
+                const float gz = sampleSdf({q.x, q.y, q.z + h}) - sampleSdf({q.x, q.y, q.z - h});
+                return normalize3({gx, gy, gz}, fallback);
             };
 
             auto sampleOverhang = [&](const Vec3f& p) -> float {
@@ -3073,11 +3093,7 @@ ObjectToolpathsResult generateShellToolpathsForLayers(
                     return ovSamplerPtr->wsSample(wp);
                 }
                 // Fallback if overhang grid was not supplied: compute -\nabla \phi_sdf \cdot \hat{g}_bed
-                const float h = 0.5f * voxelSize;
-                const float gx = sampleSdf({p.x + h, p.y, p.z}) - sampleSdf({p.x - h, p.y, p.z});
-                const float gy = sampleSdf({p.x, p.y + h, p.z}) - sampleSdf({p.x, p.y - h, p.z});
-                const float gz = sampleSdf({p.x, p.y, p.z + h}) - sampleSdf({p.x, p.y, p.z - h});
-                const Vec3f gradN = normalize3({gx, gy, gz}, gravityDirBed * -1.0f);
+                const Vec3f gradN = sampleSdfNormal(p, gravityDirBed * -1.0f, 0.5f * voxelSize);
                 return -dot3(gradN, gravityDirBed);
             };
 
@@ -3200,13 +3216,7 @@ ObjectToolpathsResult generateShellToolpathsForLayers(
                                               const Vec3f& nIso,
                                               bool isConformalSkin) -> Vec3f {
                 const float h = 0.65f * voxelSize;
-                auto rawGradAt = [&](const Vec3f& q) -> Vec3f {
-                    const float gx = sampleSdf({q.x + h, q.y, q.z}) - sampleSdf({q.x - h, q.y, q.z});
-                    const float gy = sampleSdf({q.x, q.y + h, q.z}) - sampleSdf({q.x, q.y - h, q.z});
-                    const float gz = sampleSdf({q.x, q.y, q.z + h}) - sampleSdf({q.x, q.y, q.z - h});
-                    return {gx, gy, gz};
-                };
-                const Vec3f n0 = normalize3(rawGradAt(p), nIso);
+                const Vec3f n0 = sampleSdfNormal(p, nIso, h);
                 if (isConformalSkin) {
                     return n0;
                 }
@@ -3215,8 +3225,8 @@ ObjectToolpathsResult generateShellToolpathsForLayers(
                 // below p points to the side wall), prefer the side-wall normal that the layer perimeter
                 // actually bounds rather than the 45-degree corner average.
                 const float stepIso = std::max(0.85f * voxelSize, 0.25f);
-                const Vec3f nUp = normalize3(rawGradAt(p + (nIso * stepIso)), n0);
-                const Vec3f nDown = normalize3(rawGradAt(p - (nIso * stepIso)), n0);
+                const Vec3f nUp = sampleSdfNormal(p + (nIso * stepIso), n0, h);
+                const Vec3f nDown = sampleSdfNormal(p - (nIso * stepIso), n0, h);
                 if (dot3(nUp, nDown) < 0.866f) { // > 30 deg crease between upper and lower face
                     const float alignUp = std::abs(dot3(nUp, nIso));
                     const float alignDown = std::abs(dot3(nDown, nIso));
@@ -3323,8 +3333,12 @@ ObjectToolpathsResult generateShellToolpathsForLayers(
                     const openvdb::Vec3d pM(p.x - dx, p.y - dy, p.z - dz);
                     const float tP = activeEik.wsSample(pP);
                     const float tM = activeEik.wsSample(pM);
-                    const bool inP = activeSdf.wsSample(pP) <= sdfCut;
-                    const bool inM = activeSdf.wsSample(pM) <= sdfCut;
+                    const bool inP = (exactSdf != nullptr && !exactSdf->empty())
+                        ? (sampleSdf({static_cast<float>(pP.x()), static_cast<float>(pP.y()), static_cast<float>(pP.z())}) <= sdfCut)
+                        : (activeSdf.wsSample(pP) <= sdfCut);
+                    const bool inM = (exactSdf != nullptr && !exactSdf->empty())
+                        ? (sampleSdf({static_cast<float>(pM.x()), static_cast<float>(pM.y()), static_cast<float>(pM.z())}) <= sdfCut)
+                        : (activeSdf.wsSample(pM) <= sdfCut);
                     if (inP && inM) {
                         return (tP - tM) / (2.0f * h);
                     } else if (inP) {
@@ -4223,7 +4237,9 @@ ObjectToolpathsResult generateShellToolpathsForLayers(
                         float prevBotDownSlope = 0.0f;
                         if (!isConformalSkinLayer && sdfPrevBotBelow > 0.01f * meanLayerH) {
                             const float delta = std::max(0.20f * hLocal, 0.25f * voxelSize);
-                            const float sdfBgLimit = 0.85f * sdfGrid.background();
+                            const float sdfBgLimit = (exactSdf != nullptr && !exactSdf->empty())
+                                ? std::numeric_limits<float>::max()
+                                : (0.85f * sdfGrid.background());
                             if (sdfPrevBotNoz > 0.01f * meanLayerH) {
                                 const float sDeeper = sampleSdf(p - (zNoz * (hPrevBot + delta))) - sdfZeroShift;
                                 if (sDeeper < sdfBgLimit) {
@@ -5482,11 +5498,7 @@ ObjectToolpathsResult generateShellToolpathsForLayers(
                                 const Vec3f mid = lerp3(pa.pos, pb.pos, 0.5f);
                                 const Vec3f zNoz = normalize3(pa.nozzleAxis + pb.nozzleAxis, fallbackNozzle);
                                 const Vec3f lateral = cross3(zNoz, segDir);
-                                const Vec3f rawGrad{
-                                    sampleSdf({mid.x + gStep, mid.y, mid.z}) - sampleSdf({mid.x - gStep, mid.y, mid.z}),
-                                    sampleSdf({mid.x, mid.y + gStep, mid.z}) - sampleSdf({mid.x, mid.y - gStep, mid.z}),
-                                    sampleSdf({mid.x, mid.y, mid.z + gStep}) - sampleSdf({mid.x, mid.y, mid.z - gStep}),
-                                };
+                                const Vec3f rawGrad = sampleSdfNormal(mid, {0.0f, 0.0f, 0.0f}, gStep);
                                 inwardScore += static_cast<double>(-dot3(lateral, rawGrad) * segLen);
                             }
                             if (inwardScore < 0.0) {
@@ -6136,11 +6148,7 @@ ObjectToolpathsResult generateShellToolpathsForLayers(
                     }
                     const Vec3f zNoz = sampleNozzleAxis(p);
                     const float hGrad = 0.5f * voxelSize;
-                    const Vec3f nSurf = normalize3(
-                        {sampleSdf({p.x + hGrad, p.y, p.z}) - sampleSdf({p.x - hGrad, p.y, p.z}),
-                         sampleSdf({p.x, p.y + hGrad, p.z}) - sampleSdf({p.x, p.y - hGrad, p.z}),
-                         sampleSdf({p.x, p.y, p.z + hGrad}) - sampleSdf({p.x, p.y, p.z - hGrad})},
-                        zNoz);
+                    const Vec3f nSurf = sampleSdfNormal(p, zNoz, hGrad);
                     const float cNoz = dot3(nSurf, zNoz);
                     const float hTipMargin = (cNoz > 0.0f)
                         ? std::min(latMargin, beadTipSupportDistance(cNoz, outerW.min_mm, meanLayerH))
@@ -6149,14 +6157,7 @@ ObjectToolpathsResult generateShellToolpathsForLayers(
                     float excess = phiShifted + hTipMargin - topTol;
                     if (cNoz > 0.50f) {
                         const Vec3f pDown = p - (zNoz * (latMargin + 0.10f));
-                        const Vec3f nDown = normalize3(
-                            {sampleSdf({pDown.x + hGrad, pDown.y, pDown.z}) -
-                                 sampleSdf({pDown.x - hGrad, pDown.y, pDown.z}),
-                             sampleSdf({pDown.x, pDown.y + hGrad, pDown.z}) -
-                                 sampleSdf({pDown.x, pDown.y - hGrad, pDown.z}),
-                             sampleSdf({pDown.x, pDown.y, pDown.z + hGrad}) -
-                                 sampleSdf({pDown.x, pDown.y, pDown.z - hGrad})},
-                            zNoz);
+                        const Vec3f nDown = sampleSdfNormal(pDown, zNoz, hGrad);
                         if (dot3(nDown, zNoz) > -0.50f) {
                             const float latExcess = sampleShiftedSdfForShell(pDown) + latMargin;
                             excess = std::max(excess, latExcess);
@@ -6943,10 +6944,7 @@ ObjectToolpathsResult generateShellToolpathsForLayers(
                     auto sampleTopSdfNormal = [&](const Vec3f& pSurf, const Vec3f& zNoz) -> Vec3f {
                         const float h = 0.5f * voxelSize;
                         const Vec3f q = pSurf + (zNoz * (0.15f * voxelSize));
-                        const float gx = sampleSdf({q.x + h, q.y, q.z}) - sampleSdf({q.x - h, q.y, q.z});
-                        const float gy = sampleSdf({q.x, q.y + h, q.z}) - sampleSdf({q.x, q.y - h, q.z});
-                        const float gz = sampleSdf({q.x, q.y, q.z + h}) - sampleSdf({q.x, q.y, q.z - h});
-                        return normalize3({gx, gy, gz}, zNoz);
+                        return sampleSdfNormal(q, zNoz, h);
                     };
 
                     auto evalRawLoftDeltaH = [&](const ToolpathPoint& pt, bool isOuterWall) -> float {
@@ -7032,20 +7030,26 @@ ObjectToolpathsResult generateShellToolpathsForLayers(
                         if (isOuterWall) {
                             const float hGrad = 0.5f * voxelSize;
                             auto sampleRawSdfNormal = [&](const Vec3f& q) -> Vec3f {
-                                const float gx = sampleSdf({q.x + hGrad, q.y, q.z}) -
-                                                 sampleSdf({q.x - hGrad, q.y, q.z});
-                                const float gy = sampleSdf({q.x, q.y + hGrad, q.z}) -
-                                                 sampleSdf({q.x, q.y - hGrad, q.z});
-                                const float gz = sampleSdf({q.x, q.y, q.z + hGrad}) -
-                                                 sampleSdf({q.x, q.y, q.z - hGrad});
-                                return normalize3({gx, gy, gz}, zNoz);
+                                return sampleSdfNormal(q, zNoz, hGrad);
                             };
                             auto isOuterWallLiftSafe = [&](float dz) -> bool {
                                 const float hEff = std::min(hCap, h0 + dz);
                                 const float dzFlatNozzle = std::min(rawFlatNozzleDz, 0.45f * hEff);
                                 const Vec3f q = p + (zNoz * (dz + dzFlatNozzle));
-                                const float phiQ = sampleSdf(q);
-                                const Vec3f nQ = sampleRawSdfNormal(q);
+                                float phiQ = 0.0f;
+                                Vec3f nQ = zNoz;
+                                if (exactSdf != nullptr && !exactSdf->empty()) {
+                                    const ExactSdfHit qHit = exactSdf->query(q.x, q.y, q.z);
+                                    phiQ = qHit.signedDist;
+                                    if (qHit.valid) {
+                                        nQ = normalize3(
+                                            {qHit.outwardNormal[0], qHit.outwardNormal[1], qHit.outwardNormal[2]},
+                                            zNoz);
+                                    }
+                                } else {
+                                    phiQ = sampleSdf(q);
+                                    nQ = sampleRawSdfNormal(q);
+                                }
                                 const float hTipQ = beadTipSupportDistance(dot3(nQ, zNoz), w, hEff);
                                 if (phiQ > -hTipQ - 0.010f) {
                                     return false;
@@ -7357,7 +7361,8 @@ ObjectToolpathsResult generateShellToolpathsForLayers(
                 // Tag each point with its nearest-surface 0-based `filament_slot`, filter out
                 // sub-nozzle single-voxel chatter, and split multi-colour paths into contiguous
                 // single-slot `ExtrusionPath` segments.
-                if ((filamentSlotGrid != nullptr || coarseFilamentSlotGrid != nullptr) &&
+                const bool useExactFilamentSlot = (exactSdf != nullptr && exactSdf->hasMultiFilament());
+                if ((useExactFilamentSlot || filamentSlotGrid != nullptr || coarseFilamentSlotGrid != nullptr) &&
                     !layerOut.paths.empty()) {
                     std::unique_ptr<FloatAcc> slotAccPtr;
                     if (filamentSlotGrid != nullptr) {
@@ -7407,6 +7412,9 @@ ObjectToolpathsResult generateShellToolpathsForLayers(
                     };
 
                     auto sampleFilamentSlot = [&](const ToolpathPoint& pt) -> std::uint8_t {
+                        if (useExactFilamentSlot) {
+                            return exactSdf->closestFilamentSlot(pt.x, pt.y, pt.z);
+                        }
                         const openvdb::Vec3d wp(pt.x, pt.y, pt.z);
                         std::uint8_t slot = 0;
                         if (filamentSlotGrid != nullptr && slotAccPtr &&

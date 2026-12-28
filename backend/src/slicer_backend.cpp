@@ -1,6 +1,7 @@
 #include "slicer_backend.h"
 #include "manifold-frontend/src/bridge.rs.h"
 #include "eikonal_solver.h"
+#include "exact_mesh_sdf.h"
 #include "path_generator.h"
 
 #include <algorithm>
@@ -105,13 +106,12 @@ struct ObjectRecord {
     std::vector<std::uint32_t> triangleColorsRgba;
     /// Generic dictionary of named scalar fields (e.g., "sdf", "eikonal", "overhang", "tool_tilt_deg").
     std::map<std::string, openvdb::FloatGrid::Ptr> scalarFields;
-    /// Nearest-surface packed `0xRRGGBBAA` sRGBA colour grid (stored as `Int32Grid` bit-cast).
-    openvdb::Int32Grid::Ptr surfaceColorGrid;
+    /// Persistent exact triangle-mesh BVH signed-distance & surface attribute engine.
+    std::shared_ptr<ExactMeshSdf> exactSdf;
     /// Solved 3D unit tool axis field \hat{a}(x) in bed coordinates.
     openvdb::Vec3SGrid::Ptr toolAxisGrid;
     /// Coarse full-interior grids when `isMultiResolution == true`.
     std::map<std::string, openvdb::FloatGrid::Ptr> coarseScalarFields;
-    openvdb::Int32Grid::Ptr coarseSurfaceColorGrid;
     openvdb::Vec3SGrid::Ptr coarseToolAxisGrid;
     bool isMultiResolution = false;
     float fineShellInnerDepthMm = 0.0f;
@@ -625,7 +625,8 @@ void extractWeldedWatertightMesh(
     const std::vector<std::uint8_t>* inTriangleFilamentSlots = nullptr,
     std::vector<std::uint8_t>* outTriangleFilamentSlots = nullptr,
     const std::vector<std::uint32_t>* inTriangleColorsRgba = nullptr,
-    std::vector<std::uint32_t>* outTriangleColorsRgba = nullptr)
+    std::vector<std::uint32_t>* outTriangleColorsRgba = nullptr,
+    std::vector<std::uint32_t>* outSourceTriIndices = nullptr)
 {
     outPoints.clear();
     outTriangles.clear();
@@ -637,6 +638,9 @@ void extractWeldedWatertightMesh(
     }
     if (outTriangleColorsRgba != nullptr) {
         outTriangleColorsRgba->clear();
+    }
+    if (outSourceTriIndices != nullptr) {
+        outSourceTriIndices->clear();
     }
     if (vertexBuffer.empty() || indexBuffer.size() < 3) {
         return;
@@ -669,6 +673,9 @@ void extractWeldedWatertightMesh(
     }
     if (outTriangleColorsRgba != nullptr) {
         outTriangleColorsRgba->reserve(indexBuffer.size() / 3);
+    }
+    if (outSourceTriIndices != nullptr) {
+        outSourceTriIndices->reserve(indexBuffer.size() / 3);
     }
     struct EdgeDirCounts {
         std::uint32_t forwardCount = 0; // u -> v (u < v)
@@ -705,6 +712,9 @@ void extractWeldedWatertightMesh(
                     ? (*inTriangleColorsRgba)[triIdx]
                     : 0u;
             outTriangleColorsRgba->push_back(rgba);
+        }
+        if (outSourceTriIndices != nullptr) {
+            outSourceTriIndices->push_back(static_cast<std::uint32_t>(triIdx));
         }
 
         const std::array<std::pair<std::uint32_t, std::uint32_t>, 3> halfEdges{{
@@ -852,6 +862,12 @@ void extractWeldedWatertightMesh(
                 patchTris.size(),
                 0u);
         }
+        if (outSourceTriIndices != nullptr) {
+            outSourceTriIndices->insert(
+                outSourceTriIndices->end(),
+                patchTris.size(),
+                std::numeric_limits<std::uint32_t>::max());
+        }
         if (outPatchTriangles != nullptr) {
             *outPatchTriangles = std::move(patchTris);
         }
@@ -877,498 +893,56 @@ void extractWeldedWatertightMesh(
     }
 }
 
-class IndexSpaceTriangleBvh {
-public:
-    IndexSpaceTriangleBvh(
-        const openvdb::Vec3s* indexPts,
-        std::size_t numPts,
-        const std::vector<openvdb::Vec3I>& triangles)
-        : pts_(indexPts), tris_(triangles.data())
-    {
-        if (pts_ == nullptr || tris_ == nullptr || triangles.empty()) {
-            return;
-        }
-        prims_.reserve(triangles.size());
-        for (std::size_t idx = 0; idx < triangles.size(); ++idx) {
-            const openvdb::Vec3I& tri = triangles[idx];
-            if (tri[0] >= numPts || tri[1] >= numPts || tri[2] >= numPts) {
-                continue;
-            }
-            const openvdb::Vec3s& p0 = pts_[tri[0]];
-            const openvdb::Vec3s& p1 = pts_[tri[1]];
-            const openvdb::Vec3s& p2 = pts_[tri[2]];
-            const openvdb::Vec3d v0(p0), v1(p1), v2(p2);
-            if ((v1 - v0).cross(v2 - v0).lengthSqr() <= 1e-20) {
-                continue;
-            }
-            TriPrim prim{};
-            for (int k = 0; k < 3; ++k) {
-                prim.min[k] = std::min({p0[k], p1[k], p2[k]});
-                prim.max[k] = std::max({p0[k], p1[k], p2[k]});
-                prim.cen[k] = 0.5f * (prim.min[k] + prim.max[k]);
-            }
-            prim.triIdx = static_cast<std::uint32_t>(idx);
-            prims_.push_back(prim);
-        }
-        if (prims_.empty()) {
-            return;
-        }
-        nodes_.reserve(2 * prims_.size());
-        buildNode(0, static_cast<std::uint32_t>(prims_.size()));
-    }
-
-    bool segmentIntersectsAny(const openvdb::Vec3d& a, const openvdb::Vec3d& b) const
-    {
-        if (nodes_.empty()) {
-            return false;
-        }
-        const openvdb::Vec3d d = b - a;
-        const float segMin[3] = {
-            static_cast<float>(std::min(a[0], b[0]) - 1e-4),
-            static_cast<float>(std::min(a[1], b[1]) - 1e-4),
-            static_cast<float>(std::min(a[2], b[2]) - 1e-4),
-        };
-        const float segMax[3] = {
-            static_cast<float>(std::max(a[0], b[0]) + 1e-4),
-            static_cast<float>(std::max(a[1], b[1]) + 1e-4),
-            static_cast<float>(std::max(a[2], b[2]) + 1e-4),
-        };
-
-        auto nodeOverlapsSegment = [&](const BvhNode& node) -> bool {
-            double tMin = -1e-4;
-            double tMax = 1.0 + 1e-4;
-            for (int k = 0; k < 3; ++k) {
-                if (node.max[k] < segMin[k] || node.min[k] > segMax[k]) {
-                    return false;
-                }
-                const double dk = d[k];
-                const double nMin = static_cast<double>(node.min[k]) - 1e-4;
-                const double nMax = static_cast<double>(node.max[k]) + 1e-4;
-                if (std::abs(dk) < 1e-12) {
-                    if (a[k] < nMin || a[k] > nMax) {
-                        return false;
-                    }
-                    continue;
-                }
-                const double invD = 1.0 / dk;
-                double t0 = (nMin - a[k]) * invD;
-                double t1 = (nMax - a[k]) * invD;
-                if (t0 > t1) {
-                    std::swap(t0, t1);
-                }
-                tMin = std::max(tMin, t0);
-                tMax = std::min(tMax, t1);
-                if (tMin > tMax) {
-                    return false;
-                }
-            }
-            return true;
-        };
-
-        std::uint32_t stack[64];
-        int sp = 0;
-        stack[sp++] = 0;
-        while (sp > 0) {
-            const BvhNode& node = nodes_[stack[--sp]];
-            if (!nodeOverlapsSegment(node)) {
-                continue;
-            }
-            if (node.count > 0) {
-                for (std::uint32_t p = 0; p < node.count; ++p) {
-                    const TriPrim& prim = prims_[node.leftOrFirst + p];
-                    if (prim.max[0] < segMin[0] || prim.min[0] > segMax[0] ||
-                        prim.max[1] < segMin[1] || prim.min[1] > segMax[1] ||
-                        prim.max[2] < segMin[2] || prim.min[2] > segMax[2]) {
-                        continue;
-                    }
-                    const openvdb::Vec3I& tri = tris_[prim.triIdx];
-                    const openvdb::Vec3d v0(pts_[tri[0]]);
-                    const openvdb::Vec3d v1(pts_[tri[1]]);
-                    const openvdb::Vec3d v2(pts_[tri[2]]);
-                    const openvdb::Vec3d e1 = v1 - v0;
-                    const openvdb::Vec3d e2 = v2 - v0;
-                    const openvdb::Vec3d pvec = d.cross(e2);
-                    const double det = e1.dot(pvec);
-                    if (std::abs(det) < 1e-12) {
-                        continue;
-                    }
-                    const double invDet = 1.0 / det;
-                    const openvdb::Vec3d tvec = a - v0;
-                    const double u = tvec.dot(pvec) * invDet;
-                    constexpr double kBaryEps = 1e-6;
-                    if (u < -kBaryEps || u > 1.0 + kBaryEps) {
-                        continue;
-                    }
-                    const openvdb::Vec3d qvec = tvec.cross(e1);
-                    const double v = d.dot(qvec) * invDet;
-                    if (v < -kBaryEps || (u + v) > 1.0 + kBaryEps) {
-                        continue;
-                    }
-                    const double t = e2.dot(qvec) * invDet;
-                    if (t >= -1e-6 && t <= 1.0 + 1e-6) {
-                        return true;
-                    }
-                }
-            } else {
-                if (sp + 2 <= 64) {
-                    stack[sp++] = node.rightChild;
-                    stack[sp++] = node.leftOrFirst;
-                }
-            }
-        }
-        return false;
-    }
-
-private:
-    struct TriPrim {
-        float min[3];
-        float max[3];
-        float cen[3];
-        std::uint32_t triIdx;
-    };
-
-    struct BvhNode {
-        float min[3];
-        float max[3];
-        std::uint32_t leftOrFirst;
-        std::uint32_t rightChild;
-        std::uint32_t count;
-    };
-
-    std::uint32_t buildNode(std::uint32_t begin, std::uint32_t end)
-    {
-        const std::uint32_t nodeIdx = static_cast<std::uint32_t>(nodes_.size());
-        nodes_.emplace_back();
-
-        float bMin[3] = {prims_[begin].min[0], prims_[begin].min[1], prims_[begin].min[2]};
-        float bMax[3] = {prims_[begin].max[0], prims_[begin].max[1], prims_[begin].max[2]};
-        float cMin[3] = {prims_[begin].cen[0], prims_[begin].cen[1], prims_[begin].cen[2]};
-        float cMax[3] = {prims_[begin].cen[0], prims_[begin].cen[1], prims_[begin].cen[2]};
-        for (std::uint32_t i = begin + 1; i < end; ++i) {
-            for (int k = 0; k < 3; ++k) {
-                bMin[k] = std::min(bMin[k], prims_[i].min[k]);
-                bMax[k] = std::max(bMax[k], prims_[i].max[k]);
-                cMin[k] = std::min(cMin[k], prims_[i].cen[k]);
-                cMax[k] = std::max(cMax[k], prims_[i].cen[k]);
-            }
-        }
-        for (int k = 0; k < 3; ++k) {
-            nodes_[nodeIdx].min[k] = bMin[k];
-            nodes_[nodeIdx].max[k] = bMax[k];
-        }
-
-        const std::uint32_t n = end - begin;
-        if (n <= 8u) {
-            nodes_[nodeIdx].leftOrFirst = begin;
-            nodes_[nodeIdx].rightChild = 0;
-            nodes_[nodeIdx].count = n;
-            return nodeIdx;
-        }
-
-        int axis = 0;
-        const float ex = cMax[0] - cMin[0];
-        const float ey = cMax[1] - cMin[1];
-        const float ez = cMax[2] - cMin[2];
-        if (ey > ex && ey >= ez) {
-            axis = 1;
-        } else if (ez > ex && ez > ey) {
-            axis = 2;
-        }
-
-        const std::uint32_t mid = begin + n / 2u;
-        std::nth_element(
-            prims_.begin() + begin,
-            prims_.begin() + mid,
-            prims_.begin() + end,
-            [axis](const TriPrim& lhs, const TriPrim& rhs) {
-                return lhs.cen[axis] < rhs.cen[axis];
-            });
-
-        const std::uint32_t leftIdx = buildNode(begin, mid);
-        const std::uint32_t rightIdx = buildNode(mid, end);
-        nodes_[nodeIdx].leftOrFirst = leftIdx;
-        nodes_[nodeIdx].rightChild = rightIdx;
-        nodes_[nodeIdx].count = 0;
-        return nodeIdx;
-    }
-
-    const openvdb::Vec3s* pts_ = nullptr;
-    const openvdb::Vec3I* tris_ = nullptr;
-    std::vector<TriPrim> prims_;
-    std::vector<BvhNode> nodes_;
-};
-
-/// Repairs sign errors introduced by OpenVDB's `ComputeIntersectingVoxelSign` on near-surface
-/// voxels (`|sdf| <= sqrt(0.75) * voxelSize`) at concave corners without applying morphological
-/// closing, by verifying line-of-sight visibility to signed seed neighbors against the mesh BVH.
-void repairIntersectingVoxelSigns(
+/// Replaces near-surface voxel SDF values (`|val| <= 1.25 * voxelSize`) with exact
+/// Euclidean signed distances from `ExactMeshSdf`, eliminating OpenVDB intersecting-voxel
+/// sign flips and concave-corner morphological closing in parallel across leaf nodes.
+void refineNearSurfaceSdfWithExactBvh(
     openvdb::FloatGrid& sdfGrid,
-    const openvdb::Vec3s* indexPts,
-    std::size_t numPts,
-    const std::vector<openvdb::Vec3I>& triangles,
+    const ExactMeshSdf& exactSdf,
     float voxelSize)
 {
-    if (indexPts == nullptr || triangles.empty() || !(voxelSize > 0.0f)) {
+    if (exactSdf.empty() || !(voxelSize > 0.0f)) {
         return;
     }
-    const IndexSpaceTriangleBvh bvh(indexPts, numPts, triangles);
-
-    const float kIntersectRadiusMm =
-        static_cast<float>(std::sqrt(0.75) * static_cast<double>(voxelSize));
-    const float kZeroEpsMm = 1e-5f * voxelSize;
-    const float kCandidateMaxMm = kIntersectRadiusMm + 1e-4f * voxelSize;
-    const float kSeedMinMm = kIntersectRadiusMm + 1e-3f * voxelSize;
-
-    // 26-connected offsets ordered face (6) -> edge (12) -> corner (8).
-    static const std::array<openvdb::Coord, 26> kOffsets26{{
-        {1, 0, 0},   {-1, 0, 0},  {0, 1, 0},   {0, -1, 0},  {0, 0, 1},   {0, 0, -1},
-        {1, 1, 0},   {1, -1, 0},  {-1, 1, 0},  {-1, -1, 0}, {1, 0, 1},   {1, 0, -1},
-        {-1, 0, 1},  {-1, 0, -1}, {0, 1, 1},   {0, 1, -1},  {0, -1, 1},  {0, -1, -1},
-        {1, 1, 1},   {1, 1, -1},  {1, -1, 1},  {1, -1, -1}, {-1, 1, 1},  {-1, 1, -1},
-        {-1, -1, 1}, {-1, -1, -1},
-    }};
-
-    struct CoordHash {
-        std::size_t operator()(const openvdb::Coord& c) const noexcept
-        {
-            std::uint64_t h = 14695981039346656037ULL;
-            auto mix = [&](std::uint32_t v) {
-                h ^= static_cast<std::uint64_t>(v);
-                h *= 1099511628211ULL;
-            };
-            mix(static_cast<std::uint32_t>(c.x()));
-            mix(static_cast<std::uint32_t>(c.y()));
-            mix(static_cast<std::uint32_t>(c.z()));
-            return static_cast<std::size_t>(h);
-        }
-    };
-
-    struct VoxelFlip {
-        openvdb::Index pos;
-        float newVal;
-    };
-    struct UnresolvedVoxel {
-        openvdb::Coord ijk;
-        std::size_t leafIdx;
-        openvdb::Index pos;
-        float absVal;
-    };
-
+    const float bandMm = 1.25f * voxelSize;
     std::vector<openvdb::FloatTree::LeafNodeType*> nodes;
     nodes.reserve(sdfGrid.tree().leafCount());
     sdfGrid.tree().getNodes(nodes);
     if (nodes.empty()) {
         return;
     }
-
-    std::vector<std::vector<VoxelFlip>> leafFlips(nodes.size());
-    std::vector<std::vector<UnresolvedVoxel>> leafUnresolved(nodes.size());
-    std::vector<std::vector<openvdb::Coord>> leafConflicts(nodes.size());
-
+    const openvdb::math::Transform& xform = sdfGrid.transform();
     tbb::parallel_for(
         tbb::blocked_range<std::size_t>(0, nodes.size()),
         [&](const tbb::blocked_range<std::size_t>& range) {
-            openvdb::tree::ValueAccessor<const openvdb::FloatTree> acc(sdfGrid.tree());
             for (std::size_t n = range.begin(); n < range.end(); ++n) {
-                const openvdb::FloatTree::LeafNodeType* node = nodes[n];
-                const float* data = node->buffer().data();
-                for (auto it = node->cbeginValueOn(); it; ++it) {
+                openvdb::FloatTree::LeafNodeType* node = nodes[n];
+                float* data = node->buffer().data();
+                for (auto it = node->beginValueOn(); it; ++it) {
                     const openvdb::Index pos = it.pos();
                     const float val = data[pos];
-                    const float absVal = std::abs(val);
-                    if (absVal <= kZeroEpsMm || absVal > kCandidateMaxMm) {
+                    if (std::abs(val) > bandMm) {
                         continue;
                     }
                     const openvdb::Coord ijk = node->offsetToGlobalCoord(pos);
-                    const openvdb::Vec3d centerA(
-                        static_cast<double>(ijk.x()),
-                        static_cast<double>(ijk.y()),
-                        static_cast<double>(ijk.z()));
-
-                    bool seesExt = false;
-                    bool seesInt = false;
-                    for (int m = 0; m < 26; ++m) {
-                        const openvdb::Coord nijk = ijk + kOffsets26[m];
-                        const float nval = acc.getValue(nijk);
-                        if (nval > kSeedMinMm && !seesExt) {
-                            const openvdb::Vec3d centerB(
-                                static_cast<double>(nijk.x()),
-                                static_cast<double>(nijk.y()),
-                                static_cast<double>(nijk.z()));
-                            if (!bvh.segmentIntersectsAny(centerA, centerB)) {
-                                seesExt = true;
-                            }
-                        } else if (nval < -kSeedMinMm && !seesInt) {
-                            const openvdb::Vec3d centerB(
-                                static_cast<double>(nijk.x()),
-                                static_cast<double>(nijk.y()),
-                                static_cast<double>(nijk.z()));
-                            if (!bvh.segmentIntersectsAny(centerA, centerB)) {
-                                seesInt = true;
-                            }
-                        }
-                        if (seesExt && seesInt) {
-                            break;
-                        }
-                    }
-
-                    if (seesExt && !seesInt) {
-                        if (val < 0.0f) {
-                            leafFlips[n].push_back(VoxelFlip{pos, absVal});
-                        }
-                    } else if (seesInt && !seesExt) {
-                        if (val > 0.0f) {
-                            leafFlips[n].push_back(VoxelFlip{pos, -absVal});
-                        }
-                    } else if (!seesExt && !seesInt) {
-                        leafUnresolved[n].push_back(UnresolvedVoxel{ijk, n, pos, absVal});
-                    } else {
-                        leafConflicts[n].push_back(ijk);
-                    }
+                    const openvdb::Vec3d wp = xform.indexToWorld(ijk);
+                    data[pos] = exactSdf.signedDistance(
+                        static_cast<float>(wp.x()),
+                        static_cast<float>(wp.y()),
+                        static_cast<float>(wp.z()));
                 }
             }
         });
-
-    for (std::size_t n = 0; n < nodes.size(); ++n) {
-        if (leafFlips[n].empty()) {
-            continue;
-        }
-        float* data = nodes[n]->buffer().data();
-        for (const VoxelFlip& flip : leafFlips[n]) {
-            data[flip.pos] = flip.newVal;
-        }
-    }
-
-    std::vector<UnresolvedVoxel> unresolved;
-    for (const auto& vec : leafUnresolved) {
-        unresolved.insert(unresolved.end(), vec.begin(), vec.end());
-    }
-    if (unresolved.empty()) {
-        return;
-    }
-
-    std::unordered_set<openvdb::Coord, CoordHash> unresolvedSet;
-    unresolvedSet.reserve(unresolved.size() * 2);
-    for (const UnresolvedVoxel& u : unresolved) {
-        unresolvedSet.insert(u.ijk);
-    }
-    std::unordered_set<openvdb::Coord, CoordHash> conflictSet;
-    for (const auto& vec : leafConflicts) {
-        conflictSet.insert(vec.begin(), vec.end());
-    }
-
-    openvdb::tree::ValueAccessor<const openvdb::FloatTree> acc(sdfGrid.tree());
-    struct WaveUpdate {
-        std::size_t leafIdx;
-        openvdb::Index pos;
-        float newVal;
-    };
-    std::vector<WaveUpdate> roundUpdates;
-    std::vector<openvdb::Coord> roundResolvedCoords;
-    std::vector<openvdb::Coord> roundConflictCoords;
-    std::vector<UnresolvedVoxel> nextUnresolved;
-
-    for (int round = 0; round < 64 && !unresolved.empty(); ++round) {
-        roundUpdates.clear();
-        roundResolvedCoords.clear();
-        roundConflictCoords.clear();
-        nextUnresolved.clear();
-
-        for (const UnresolvedVoxel& u : unresolved) {
-            const openvdb::Vec3d centerA(
-                static_cast<double>(u.ijk.x()),
-                static_cast<double>(u.ijk.y()),
-                static_cast<double>(u.ijk.z()));
-            bool seesExt = false;
-            bool seesInt = false;
-            for (int m = 0; m < 26; ++m) {
-                const openvdb::Coord nijk = u.ijk + kOffsets26[m];
-                if (unresolvedSet.count(nijk) || conflictSet.count(nijk)) {
-                    continue;
-                }
-                const float nval = acc.getValue(nijk);
-                if (std::abs(nval) <= kZeroEpsMm) {
-                    continue;
-                }
-                if (nval > 0.0f && !seesExt) {
-                    const openvdb::Vec3d centerB(
-                        static_cast<double>(nijk.x()),
-                        static_cast<double>(nijk.y()),
-                        static_cast<double>(nijk.z()));
-                    if (!bvh.segmentIntersectsAny(centerA, centerB)) {
-                        seesExt = true;
-                    }
-                } else if (nval < 0.0f && !seesInt) {
-                    const openvdb::Vec3d centerB(
-                        static_cast<double>(nijk.x()),
-                        static_cast<double>(nijk.y()),
-                        static_cast<double>(nijk.z()));
-                    if (!bvh.segmentIntersectsAny(centerA, centerB)) {
-                        seesInt = true;
-                    }
-                }
-                if (seesExt && seesInt) {
-                    break;
-                }
-            }
-
-            if (seesExt && !seesInt) {
-                roundUpdates.push_back(WaveUpdate{u.leafIdx, u.pos, u.absVal});
-                roundResolvedCoords.push_back(u.ijk);
-            } else if (seesInt && !seesExt) {
-                roundUpdates.push_back(WaveUpdate{u.leafIdx, u.pos, -u.absVal});
-                roundResolvedCoords.push_back(u.ijk);
-            } else if (seesExt && seesInt) {
-                roundConflictCoords.push_back(u.ijk);
-            } else {
-                nextUnresolved.push_back(u);
-            }
-        }
-
-        if (roundResolvedCoords.empty() && roundConflictCoords.empty()) {
-            break;
-        }
-        for (const WaveUpdate& upd : roundUpdates) {
-            nodes[upd.leafIdx]->buffer().data()[upd.pos] = upd.newVal;
-        }
-        for (const openvdb::Coord& c : roundResolvedCoords) {
-            unresolvedSet.erase(c);
-        }
-        for (const openvdb::Coord& c : roundConflictCoords) {
-            unresolvedSet.erase(c);
-            conflictSet.insert(c);
-        }
-        unresolved.swap(nextUnresolved);
-    }
-
-    // Any remaining unresolved voxel is enclosed inside a sub-band thin wall with no
-    // unobstructed path to an exterior or deep-interior seed: treat as interior.
-    for (const UnresolvedVoxel& u : unresolved) {
-        nodes[u.leafIdx]->buffer().data()[u.pos] = -u.absVal;
-    }
 }
 
-openvdb::FloatGrid::Ptr buildSdfAndFilamentSlotGrids(
+openvdb::FloatGrid::Ptr buildSdfGrid(
     const openvdb::math::Transform& xform,
     const std::vector<openvdb::Vec3s>& points,
     const std::vector<openvdb::Vec3I>& triangles,
     float exBandVoxels,
     float inBandVoxels,
-    const std::vector<std::uint8_t>& triangleFilamentSlots,
-    bool hasMultiFilament,
-    openvdb::FloatGrid::Ptr* outFilamentSlotGrid,
-    const std::vector<std::uint32_t>& triangleColorsRgba,
-    bool hasSurfaceColors,
-    openvdb::Int32Grid::Ptr* outSurfaceColorGrid)
+    const ExactMeshSdf& exactSdf)
 {
-    if (outFilamentSlotGrid != nullptr) {
-        outFilamentSlotGrid->reset();
-    }
-    if (outSurfaceColorGrid != nullptr) {
-        outSurfaceColorGrid->reset();
-    }
-    const bool wantSlotGrid = hasMultiFilament && (outFilamentSlotGrid != nullptr);
-    const bool wantColorGrid = hasSurfaceColors && (outSurfaceColorGrid != nullptr);
     if (points.empty() || triangles.empty()) {
         std::vector<openvdb::Vec4I> quads;
         return openvdb::tools::meshToSignedDistanceField<openvdb::FloatGrid>(
@@ -1385,97 +959,21 @@ openvdb::FloatGrid::Ptr buildSdfAndFilamentSlotGrids(
     openvdb::tools::QuadAndTriangleDataAdapter<openvdb::Vec3s, openvdb::Vec3I> meshAdapter(
         indexSpacePoints.get(), numPoints, &triangles[0], triangles.size());
 
-    openvdb::Int32Grid::Ptr polyIdxGrid;
-    if (wantSlotGrid || wantColorGrid) {
-        polyIdxGrid = openvdb::Int32Grid::create(openvdb::Int32(openvdb::util::INVALID_IDX));
-        polyIdxGrid->setTransform(xform.copy());
-    }
-
-    // Disable OpenVDB's default post-voxelization renormalization pass (`Offset(-0.8*dx) ->
-    // Renormalize -> MinCombine -> Offset(+0.8*dx)`), which performs a morphological closing of
-    // radius `0.8 * voxelSize` that fills sharp concave 90-degree corners with phantom negative SDF.
-    // Intersecting-voxel removal remains enabled, and `repairIntersectingVoxelSigns` fixes
-    // OpenVDB's `ComputeIntersectingVoxelSign` half-space sign flips at concave corners.
+    // Disable OpenVDB default renormalization closing; `refineNearSurfaceSdfWithExactBvh`
+    // stamps exact Euclidean signed distances across the entire near-surface shell.
     openvdb::FloatGrid::Ptr sdfGrid = openvdb::tools::meshToVolume<openvdb::FloatGrid>(
         meshAdapter,
         xform,
         exBandVoxels,
         inBandVoxels,
         openvdb::tools::DISABLE_RENORMALIZATION,
-        polyIdxGrid.get());
+        nullptr);
 
     if (sdfGrid) {
-        repairIntersectingVoxelSigns(
+        refineNearSurfaceSdfWithExactBvh(
             *sdfGrid,
-            indexSpacePoints.get(),
-            numPoints,
-            triangles,
+            exactSdf,
             static_cast<float>(xform.voxelSize()[0]));
-    }
-
-    if (!wantSlotGrid && !wantColorGrid) {
-        return sdfGrid;
-    }
-
-    openvdb::FloatGrid::Ptr slotGrid;
-    if (wantSlotGrid) {
-        slotGrid = openvdb::FloatGrid::create(0.0f);
-        slotGrid->setTransform(xform.copy());
-        slotGrid->setName("filament_slot");
-    }
-    openvdb::Int32Grid::Ptr colorGrid;
-    if (wantColorGrid) {
-        colorGrid = openvdb::Int32Grid::create(0);
-        colorGrid->setTransform(xform.copy());
-        colorGrid->setName("surface_color_rgba");
-    }
-
-    if (wantSlotGrid && wantColorGrid) {
-        auto slotAcc = slotGrid->getAccessor();
-        auto colorAcc = colorGrid->getAccessor();
-        for (auto iter = polyIdxGrid->cbeginValueOn(); iter; ++iter) {
-            const std::int32_t triIdx = *iter;
-            if (triIdx >= 0) {
-                const std::size_t uIdx = static_cast<std::size_t>(triIdx);
-                const openvdb::Coord coord = iter.getCoord();
-                if (uIdx < triangleFilamentSlots.size()) {
-                    slotAcc.setValueOn(coord, static_cast<float>(triangleFilamentSlots[uIdx]));
-                }
-                if (uIdx < triangleColorsRgba.size() && triangleColorsRgba[uIdx] != 0u) {
-                    colorAcc.setValueOn(
-                        coord,
-                        static_cast<std::int32_t>(triangleColorsRgba[uIdx]));
-                }
-            }
-        }
-    } else if (wantSlotGrid) {
-        auto slotAcc = slotGrid->getAccessor();
-        for (auto iter = polyIdxGrid->cbeginValueOn(); iter; ++iter) {
-            const std::int32_t triIdx = *iter;
-            if (triIdx >= 0 && static_cast<std::size_t>(triIdx) < triangleFilamentSlots.size()) {
-                slotAcc.setValueOn(
-                    iter.getCoord(),
-                    static_cast<float>(triangleFilamentSlots[static_cast<std::size_t>(triIdx)]));
-            }
-        }
-    } else if (wantColorGrid) {
-        auto colorAcc = colorGrid->getAccessor();
-        for (auto iter = polyIdxGrid->cbeginValueOn(); iter; ++iter) {
-            const std::int32_t triIdx = *iter;
-            if (triIdx >= 0 && static_cast<std::size_t>(triIdx) < triangleColorsRgba.size()) {
-                const std::uint32_t rgba = triangleColorsRgba[static_cast<std::size_t>(triIdx)];
-                if (rgba != 0u) {
-                    colorAcc.setValueOn(iter.getCoord(), static_cast<std::int32_t>(rgba));
-                }
-            }
-        }
-    }
-
-    if (wantSlotGrid) {
-        *outFilamentSlotGrid = slotGrid;
-    }
-    if (wantColorGrid) {
-        *outSurfaceColorGrid = colorGrid;
     }
     return sdfGrid;
 }
@@ -1496,10 +994,9 @@ void buildObjectScalarFields(
     float narrowBandVoxels = 6.0f)
 {
     rec.scalarFields.clear();
-    rec.surfaceColorGrid.reset();
+    rec.exactSdf.reset();
     rec.toolAxisGrid.reset();
     rec.coarseScalarFields.clear();
-    rec.coarseSurfaceColorGrid.reset();
     rec.coarseToolAxisGrid.reset();
     rec.isMultiResolution = false;
     rec.fineShellInnerDepthMm = 0.0f;
@@ -1521,6 +1018,7 @@ void buildObjectScalarFields(
     std::vector<openvdb::Vec3I> triangles;
     std::vector<std::uint8_t> weldedTriFilamentSlots;
     std::vector<std::uint32_t> weldedTriColorsRgba;
+    std::vector<std::uint32_t> sourceTriIndices;
     const bool hasInputFilamentSlots = !rec.triangleFilamentSlots.empty();
     const bool hasInputColorsRgba = !rec.triangleColorsRgba.empty();
     extractWeldedWatertightMesh(
@@ -1532,27 +1030,17 @@ void buildObjectScalarFields(
         hasInputFilamentSlots ? &rec.triangleFilamentSlots : nullptr,
         hasInputFilamentSlots ? &weldedTriFilamentSlots : nullptr,
         hasInputColorsRgba ? &rec.triangleColorsRgba : nullptr,
-        hasInputColorsRgba ? &weldedTriColorsRgba : nullptr);
+        hasInputColorsRgba ? &weldedTriColorsRgba : nullptr,
+        &sourceTriIndices);
     if (points.empty() || triangles.empty()) {
         return;
     }
-    bool hasMultiFilament = false;
-    if (!weldedTriFilamentSlots.empty()) {
-        const std::uint8_t firstSlot = weldedTriFilamentSlots.front();
-        for (const std::uint8_t s : weldedTriFilamentSlots) {
-            if (s != 0u || s != firstSlot) {
-                hasMultiFilament = true;
-                break;
-            }
-        }
-    }
-    bool hasSurfaceColors = false;
-    for (const std::uint32_t rgba : weldedTriColorsRgba) {
-        if (rgba != 0u) {
-            hasSurfaceColors = true;
-            break;
-        }
-    }
+    rec.exactSdf = ExactMeshSdf::build(
+        points,
+        triangles,
+        weldedTriFilamentSlots,
+        weldedTriColorsRgba,
+        sourceTriIndices);
     std::vector<openvdb::Vec4I> quads;
 
     // Prepare solver context from the backend's active tool, layer height, and hints
@@ -1605,6 +1093,7 @@ void buildObjectScalarFields(
         backend.orderFieldMode() == 1,
         backend.conformalSkinSpec(),
         {},
+        rec.exactSdf.get(),
     };
 
     for (const auto& ffiHint : backend.spatialOrientationHints()) {
@@ -1667,20 +1156,13 @@ void buildObjectScalarFields(
 
             openvdb::math::Transform::Ptr fineXform =
                 openvdb::math::Transform::createLinearTransform(fineVoxelSize);
-            openvdb::FloatGrid::Ptr fineFilamentSlotGrid;
-            openvdb::Int32Grid::Ptr fineSurfaceColorGrid;
-            openvdb::FloatGrid::Ptr fineSdfGrid = buildSdfAndFilamentSlotGrids(
+            openvdb::FloatGrid::Ptr fineSdfGrid = buildSdfGrid(
                 *fineXform,
                 points,
                 triangles,
                 exBandFineVoxels,
                 inBandFineVoxels,
-                weldedTriFilamentSlots,
-                hasMultiFilament,
-                &fineFilamentSlotGrid,
-                weldedTriColorsRgba,
-                hasSurfaceColors,
-                &fineSurfaceColorGrid);
+                *rec.exactSdf);
             fineSdfGrid->setName("sdf");
 
             // Check whether the part actually has a deep interior core beyond `inBandFineMm`.
@@ -1700,10 +1182,6 @@ void buildObjectScalarFields(
 
             if (deepCoreFloorVoxels < 128) {
                 rec.scalarFields["sdf"] = fineSdfGrid;
-                if (fineFilamentSlotGrid) {
-                    rec.scalarFields["filament_slot"] = fineFilamentSlotGrid;
-                }
-                rec.surfaceColorGrid = fineSurfaceColorGrid;
                 EikonalSolveResult fineDirectSolved = solveConstrainedEikonal(
                     *fineSdfGrid,
                     rec.minZ,
@@ -1742,26 +1220,15 @@ void buildObjectScalarFields(
 
                 openvdb::math::Transform::Ptr coarseXform =
                     openvdb::math::Transform::createLinearTransform(coarseVoxelSize);
-                openvdb::FloatGrid::Ptr coarseFilamentSlotGrid;
-                openvdb::Int32Grid::Ptr coarseSurfaceColorGrid;
-                openvdb::FloatGrid::Ptr coarseSdfGrid = buildSdfAndFilamentSlotGrids(
+                openvdb::FloatGrid::Ptr coarseSdfGrid = buildSdfGrid(
                     *coarseXform,
                     points,
                     triangles,
                     exBandCoarseVoxels,
                     inBandCoarseVoxels,
-                    weldedTriFilamentSlots,
-                    hasMultiFilament,
-                    &coarseFilamentSlotGrid,
-                    weldedTriColorsRgba,
-                    hasSurfaceColors,
-                    &coarseSurfaceColorGrid);
+                    *rec.exactSdf);
                 coarseSdfGrid->setName("sdf");
                 rec.coarseScalarFields["sdf"] = coarseSdfGrid;
-                if (coarseFilamentSlotGrid) {
-                    rec.coarseScalarFields["filament_slot"] = coarseFilamentSlotGrid;
-                }
-                rec.coarseSurfaceColorGrid = coarseSurfaceColorGrid;
 
                 EikonalSolverContext coarseCtx = ctx;
                 coarseCtx.reportProgress = [](float frac, const char* msg) {
@@ -1782,10 +1249,6 @@ void buildObjectScalarFields(
                 rec.coarseToolAxisGrid = coarseSolved.toolAxisGrid;
 
                 rec.scalarFields["sdf"] = fineSdfGrid;
-                if (fineFilamentSlotGrid) {
-                    rec.scalarFields["filament_slot"] = fineFilamentSlotGrid;
-                }
-                rec.surfaceColorGrid = fineSurfaceColorGrid;
 
                 EikonalSolveResult fineSolved = solveFineShellWithCoarseGuidance(
                     *fineSdfGrid,
@@ -1834,26 +1297,15 @@ void buildObjectScalarFields(
         openvdb::math::Transform::createLinearTransform(voxelSize);
 
     // 1. Compute full-interior + exterior Signed Distance Field ("sdf")
-    openvdb::FloatGrid::Ptr filamentSlotGrid;
-    openvdb::Int32Grid::Ptr surfaceColorGrid;
-    openvdb::FloatGrid::Ptr sdfGrid = buildSdfAndFilamentSlotGrids(
+    openvdb::FloatGrid::Ptr sdfGrid = buildSdfGrid(
         *xform,
         points,
         triangles,
         exBandVoxels,
         inBandVoxels,
-        weldedTriFilamentSlots,
-        hasMultiFilament,
-        &filamentSlotGrid,
-        weldedTriColorsRgba,
-        hasSurfaceColors,
-        &surfaceColorGrid);
+        *rec.exactSdf);
     sdfGrid->setName("sdf");
     rec.scalarFields["sdf"] = sdfGrid;
-    if (filamentSlotGrid) {
-        rec.scalarFields["filament_slot"] = filamentSlotGrid;
-    }
-    rec.surfaceColorGrid = surfaceColorGrid;
 
     // 2. Solve iterative constrained 3D Eikonal + tool orientation fields
     EikonalSolveResult solved = solveConstrainedEikonal(
@@ -2856,9 +2308,7 @@ std::uint64_t SlicerBackend::cloneObject(
             rec.scalarFields[kv.first] = kv.second->deepCopy();
         }
     }
-    if (src.surfaceColorGrid) {
-        rec.surfaceColorGrid = src.surfaceColorGrid->deepCopy();
-    }
+    rec.exactSdf = src.exactSdf;
     if (src.toolAxisGrid) {
         rec.toolAxisGrid = src.toolAxisGrid->deepCopy();
     }
@@ -2866,9 +2316,6 @@ std::uint64_t SlicerBackend::cloneObject(
         if (kv.second) {
             rec.coarseScalarFields[kv.first] = kv.second->deepCopy();
         }
-    }
-    if (src.coarseSurfaceColorGrid) {
-        rec.coarseSurfaceColorGrid = src.coarseSurfaceColorGrid->deepCopy();
     }
     if (src.coarseToolAxisGrid) {
         rec.coarseToolAxisGrid = src.coarseToolAxisGrid->deepCopy();
@@ -2989,10 +2436,9 @@ bool SlicerBackend::setObjectScale(
 
     // Clear cached OpenVDB fields so subsequent field/slice passes use the scaled mm geometry
     rec.scalarFields.clear();
-    rec.surfaceColorGrid.reset();
+    rec.exactSdf.reset();
     rec.toolAxisGrid.reset();
     rec.coarseScalarFields.clear();
-    rec.coarseSurfaceColorGrid.reset();
     rec.coarseToolAxisGrid.reset();
     rec.hasCachedSelectedLayers = false;
     return true;
@@ -3053,6 +2499,10 @@ void SlicerBackend::setObjectTriangleFilamentSlots(
     } else {
         it->second.triangleFilamentSlots.clear();
     }
+    if (it->second.exactSdf) {
+        it->second.exactSdf =
+            it->second.exactSdf->withUpdatedFilamentSlots(it->second.triangleFilamentSlots);
+    }
 }
 
 std::vector<std::uint8_t> SlicerBackend::objectTriangleFilamentSlots(std::uint64_t objectId) const {
@@ -3076,6 +2526,10 @@ void SlicerBackend::setObjectTriangleColorsRgba(
         it->second.triangleColorsRgba.assign(colorsRgba, colorsRgba + count);
     } else {
         it->second.triangleColorsRgba.clear();
+    }
+    if (it->second.exactSdf) {
+        it->second.exactSdf =
+            it->second.exactSdf->withUpdatedColorsRgba(it->second.triangleColorsRgba);
     }
 }
 
@@ -3154,6 +2608,20 @@ std::vector<float> SlicerBackend::sampleObjectSdf(
         return out;
     }
     const ObjectRecord& rec = it->second;
+    if (rec.exactSdf && !rec.exactSdf->empty()) {
+        const ExactMeshSdf& exact = *rec.exactSdf;
+        tbb::parallel_for(
+            tbb::blocked_range<std::size_t>(0, numPts, 256),
+            [&](const tbb::blocked_range<std::size_t>& r) {
+                for (std::size_t i = r.begin(); i != r.end(); ++i) {
+                    out[i] = exact.signedDistance(
+                        pointsXyz[3 * i + 0],
+                        pointsXyz[3 * i + 1],
+                        pointsXyz[3 * i + 2]);
+                }
+            });
+        return out;
+    }
     const auto sdfIt = rec.scalarFields.find("sdf");
     if (sdfIt == rec.scalarFields.end() || !sdfIt->second) {
         return out;
@@ -3203,6 +2671,28 @@ std::vector<SurfaceOpticalSample> SlicerBackend::sampleObjectSurfaceOptics(
         return out;
     }
     const ObjectRecord& rec = it->second;
+    if (rec.exactSdf && !rec.exactSdf->empty()) {
+        const ExactMeshSdf& exact = *rec.exactSdf;
+        tbb::parallel_for(
+            tbb::blocked_range<std::size_t>(0, numPts, 256),
+            [&](const tbb::blocked_range<std::size_t>& r) {
+                for (std::size_t i = r.begin(); i != r.end(); ++i) {
+                    const float px = pointsXyz[i * 3 + 0];
+                    const float py = pointsXyz[i * 3 + 1];
+                    const float pz = pointsXyz[i * 3 + 2];
+                    const ExactSdfHit hit = exact.query(px, py, pz);
+                    SurfaceOpticalSample sample{};
+                    sample.sdf_mm = hit.signedDist;
+                    sample.surf_nx = hit.outwardNormal[0];
+                    sample.surf_ny = hit.outwardNormal[1];
+                    sample.surf_nz = hit.outwardNormal[2];
+                    sample.rgba_packed = hit.valid ? exact.colorRgbaForTriangle(hit.triIdx) : 0u;
+                    sample.filament_slot = hit.valid ? exact.filamentSlotForTriangle(hit.triIdx) : 0u;
+                    out[i] = sample;
+                }
+            });
+        return out;
+    }
     const auto sdfIt = rec.scalarFields.find("sdf");
     if (sdfIt == rec.scalarFields.end() || !sdfIt->second) {
         return out;
@@ -3235,11 +2725,8 @@ std::vector<SurfaceOpticalSample> SlicerBackend::sampleObjectSurfaceOptics(
         }
     }
 
-    const openvdb::Int32Grid* colorGridPtr = rec.surfaceColorGrid ? rec.surfaceColorGrid.get() : nullptr;
-    const openvdb::Int32Grid* coarseColorGridPtr =
-        (rec.isMultiResolution && rec.coarseSurfaceColorGrid)
-            ? rec.coarseSurfaceColorGrid.get()
-            : nullptr;
+    const openvdb::Int32Grid* colorGridPtr = nullptr;
+    const openvdb::Int32Grid* coarseColorGridPtr = nullptr;
 
     tbb::parallel_for(
         tbb::blocked_range<std::size_t>(0, numPts, 256),
@@ -3702,6 +3189,10 @@ std::vector<std::string> SlicerBackend::listObjectFields(std::uint64_t objectId)
             names.push_back(name);
         }
     }
+    if (it->second.exactSdf && it->second.exactSdf->hasMultiFilament() &&
+        std::find(names.begin(), names.end(), "filament_slot") == names.end()) {
+        names.push_back("filament_slot");
+    }
     return names;
 }
 
@@ -3721,6 +3212,21 @@ FieldStats SlicerBackend::getObjectFieldStats(std::uint64_t objectId, const std:
     }
     const auto fieldIt = objIt->second.scalarFields.find(fieldName);
     if (fieldIt == objIt->second.scalarFields.end() || !fieldIt->second) {
+        if (fieldName == "filament_slot" && objIt->second.exactSdf &&
+            objIt->second.exactSdf->hasMultiFilament()) {
+            const ExactMeshSdf& exact = *objIt->second.exactSdf;
+            stats.valid = true;
+            stats.min_value = static_cast<float>(exact.minFilamentSlot());
+            stats.max_value = static_cast<float>(exact.maxFilamentSlot());
+            const auto sdfIt = objIt->second.scalarFields.find("sdf");
+            if (sdfIt != objIt->second.scalarFields.end() && sdfIt->second) {
+                stats.active_voxel_count = sdfIt->second->activeVoxelCount();
+                stats.voxel_size = static_cast<float>(sdfIt->second->transform().voxelSize()[0]);
+            } else {
+                stats.active_voxel_count = exact.triangleCount();
+                stats.voxel_size = 0.0f;
+            }
+        }
         return stats;
     }
 
@@ -3808,10 +3314,9 @@ bool SlicerBackend::recomputeObjectFields(
         const auto it = impl_->objects.find(objectId);
         if (it != impl_->objects.end()) {
             it->second.scalarFields = std::move(workingRec.scalarFields);
-            it->second.surfaceColorGrid = std::move(workingRec.surfaceColorGrid);
+            it->second.exactSdf = std::move(workingRec.exactSdf);
             it->second.toolAxisGrid = std::move(workingRec.toolAxisGrid);
             it->second.coarseScalarFields = std::move(workingRec.coarseScalarFields);
-            it->second.coarseSurfaceColorGrid = std::move(workingRec.coarseSurfaceColorGrid);
             it->second.coarseToolAxisGrid = std::move(workingRec.coarseToolAxisGrid);
             it->second.isMultiResolution = workingRec.isMultiResolution;
             it->second.fineShellInnerDepthMm = workingRec.fineShellInnerDepthMm;
@@ -3969,13 +3474,30 @@ IsoSurfaceMesh SlicerBackend::extractFieldIsosurface(
         carrierSdfSampler(carrierSdfAcc, carrierSdfGrid.transform());
 
     std::vector<float> vertSdf(verts.size(), 0.0f);
-    for (std::size_t i = 0; i < verts.size(); ++i) {
-        const openvdb::Vec3d wp(verts[i].x, verts[i].y, verts[i].z);
-        const float fSdf = fineSdfSampler.wsSample(wp);
-        if (coarseSdfPtr != nullptr && (fSdf <= fineInnerCutoff || fSdf >= fineOuterCutoff)) {
-            vertSdf[i] = carrierSdfSampler.wsSample(wp);
+    if (rec.exactSdf && !rec.exactSdf->empty()) {
+        const ExactMeshSdf& exact = *rec.exactSdf;
+        if (verts.size() >= 1024) {
+            tbb::parallel_for(
+                tbb::blocked_range<std::size_t>(0, verts.size(), 256),
+                [&](const tbb::blocked_range<std::size_t>& r) {
+                    for (std::size_t i = r.begin(); i != r.end(); ++i) {
+                        vertSdf[i] = exact.signedDistance(verts[i].x, verts[i].y, verts[i].z);
+                    }
+                });
         } else {
-            vertSdf[i] = fSdf;
+            for (std::size_t i = 0; i < verts.size(); ++i) {
+                vertSdf[i] = exact.signedDistance(verts[i].x, verts[i].y, verts[i].z);
+            }
+        }
+    } else {
+        for (std::size_t i = 0; i < verts.size(); ++i) {
+            const openvdb::Vec3d wp(verts[i].x, verts[i].y, verts[i].z);
+            const float fSdf = fineSdfSampler.wsSample(wp);
+            if (coarseSdfPtr != nullptr && (fSdf <= fineInnerCutoff || fSdf >= fineOuterCutoff)) {
+                vertSdf[i] = carrierSdfSampler.wsSample(wp);
+            } else {
+                vertSdf[i] = fSdf;
+            }
         }
     }
 
@@ -4082,12 +3604,24 @@ IsoSurfaceMesh SlicerBackend::extractFieldIsosurface(
 
         const float denomAB = dB - dA;
         const float denomAC = dC - dA;
-        const float tAB = (std::abs(denomAB) > 1.0e-8f)
+        float tAB = (std::abs(denomAB) > 1.0e-8f)
             ? std::clamp(-dA / denomAB, 0.0f, 1.0f)
             : 0.5f;
-        const float tAC = (std::abs(denomAC) > 1.0e-8f)
+        float tAC = (std::abs(denomAC) > 1.0e-8f)
             ? std::clamp(-dA / denomAC, 0.0f, 1.0f)
             : 0.5f;
+        if (rec.exactSdf && !rec.exactSdf->empty()) {
+            const std::array<float, 3> pA{verts[idxA].x, verts[idxA].y, verts[idxA].z};
+            const std::array<float, 3> pB{verts[idxB].x, verts[idxB].y, verts[idxB].z};
+            const std::array<float, 3> pC{verts[idxC].x, verts[idxC].y, verts[idxC].z};
+            float tHit = 0.0f;
+            if (rec.exactSdf->intersectSegment(pA, pB, tHit)) {
+                tAB = tHit;
+            }
+            if (rec.exactSdf->intersectSegment(pA, pC, tHit)) {
+                tAC = tHit;
+            }
+        }
 
         const RenderVertex vAB = lerpVertex(verts[idxA], verts[idxB], tAB);
         const RenderVertex vAC = lerpVertex(verts[idxA], verts[idxC], tAC);
@@ -4146,12 +3680,24 @@ FieldSlice2D SlicerBackend::sampleFieldSlice(
         return slice;
     }
     const ObjectRecord& rec = objIt->second;
+    const bool virtualFilamentField =
+        (fieldName == "filament_slot") &&
+        (rec.scalarFields.find(fieldName) == rec.scalarFields.end()) &&
+        rec.exactSdf && rec.exactSdf->hasMultiFilament();
     const auto fieldIt = rec.scalarFields.find(fieldName);
-    if (fieldIt == rec.scalarFields.end() || !fieldIt->second) {
+    if (!virtualFilamentField && (fieldIt == rec.scalarFields.end() || !fieldIt->second)) {
         return slice;
     }
 
-    const openvdb::FloatGrid& grid = *fieldIt->second;
+    const auto sdfFieldIt = rec.scalarFields.find("sdf");
+    const openvdb::FloatGrid* fallbackGridPtr =
+        (!virtualFilamentField && fieldIt != rec.scalarFields.end() && fieldIt->second)
+            ? fieldIt->second.get()
+            : ((sdfFieldIt != rec.scalarFields.end() && sdfFieldIt->second) ? sdfFieldIt->second.get() : nullptr);
+    if (fallbackGridPtr == nullptr) {
+        return slice;
+    }
+    const openvdb::FloatGrid& grid = *fallbackGridPtr;
     const float bg = grid.background();
     const float voxel = static_cast<float>(grid.transform().voxelSize()[0]);
     const float maxSpan = std::max({
@@ -4261,27 +3807,123 @@ FieldSlice2D SlicerBackend::sampleFieldSlice(
     const float fineOuterCutoff = sdfGridPtr->background() - 1.5f * voxel;
 
     const std::size_t totalPixels = static_cast<std::size_t>(res) * res;
-    slice.values.reserve(totalPixels);
-    slice.sdf_values.reserve(totalPixels);
-    for (std::uint32_t iv = 0; iv < res; ++iv) {
-        const float fv = (static_cast<float>(iv) + 0.5f) / static_cast<float>(res);
-        for (std::uint32_t iu = 0; iu < res; ++iu) {
-            const float fu = (static_cast<float>(iu) + 0.5f) / static_cast<float>(res);
-            const openvdb::Vec3d wp(
-                slice.origin[0] + fu * slice.u_vec[0] + fv * slice.v_vec[0],
-                slice.origin[1] + fu * slice.u_vec[1] + fv * slice.v_vec[1],
-                slice.origin[2] + fu * slice.u_vec[2] + fv * slice.v_vec[2]);
-            const float fSdf = sdfSampler.wsSample(wp);
-            if (rec.isMultiResolution && coarseSdfPtr != nullptr &&
-                (fSdf <= fineInnerCutoff || fSdf >= fineOuterCutoff)) {
-                slice.values.push_back(coarseFieldSampler.wsSample(wp));
-                slice.sdf_values.push_back(coarseSdfSampler.wsSample(wp));
-            } else {
-                slice.values.push_back(sampler.wsSample(wp));
-                slice.sdf_values.push_back(fSdf);
-            }
+    std::vector<float> sliceValues(totalPixels, 0.0f);
+    std::vector<float> sliceSdfValues(totalPixels, 0.0f);
+    auto commitSliceBuffers = [&]() {
+        slice.values.reserve(totalPixels);
+        slice.sdf_values.reserve(totalPixels);
+        for (const float v : sliceValues) {
+            slice.values.push_back(v);
         }
+        for (const float s : sliceSdfValues) {
+            slice.sdf_values.push_back(s);
+        }
+    };
+
+    if (fieldName == "sdf" && rec.exactSdf && !rec.exactSdf->empty()) {
+        const ExactMeshSdf& exact = *rec.exactSdf;
+        tbb::parallel_for(
+            tbb::blocked_range<std::uint32_t>(0, res),
+            [&](const tbb::blocked_range<std::uint32_t>& r) {
+                for (std::uint32_t iv = r.begin(); iv != r.end(); ++iv) {
+                    const float fv = (static_cast<float>(iv) + 0.5f) / static_cast<float>(res);
+                    const std::size_t rowOff = static_cast<std::size_t>(iv) * res;
+                    for (std::uint32_t iu = 0; iu < res; ++iu) {
+                        const float fu = (static_cast<float>(iu) + 0.5f) / static_cast<float>(res);
+                        const float d = exact.signedDistance(
+                            slice.origin[0] + fu * slice.u_vec[0] + fv * slice.v_vec[0],
+                            slice.origin[1] + fu * slice.u_vec[1] + fv * slice.v_vec[1],
+                            slice.origin[2] + fu * slice.u_vec[2] + fv * slice.v_vec[2]);
+                        sliceValues[rowOff + iu] = d;
+                        sliceSdfValues[rowOff + iu] = d;
+                    }
+                }
+            });
+        commitSliceBuffers();
+        return slice;
     }
+
+    if (virtualFilamentField && rec.exactSdf && rec.exactSdf->hasMultiFilament()) {
+        const ExactMeshSdf& exact = *rec.exactSdf;
+        slice.min_value = static_cast<float>(exact.minFilamentSlot());
+        slice.max_value = static_cast<float>(exact.maxFilamentSlot());
+        tbb::parallel_for(
+            tbb::blocked_range<std::uint32_t>(0, res),
+            [&](const tbb::blocked_range<std::uint32_t>& r) {
+                for (std::uint32_t iv = r.begin(); iv != r.end(); ++iv) {
+                    const float fv = (static_cast<float>(iv) + 0.5f) / static_cast<float>(res);
+                    const std::size_t rowOff = static_cast<std::size_t>(iv) * res;
+                    for (std::uint32_t iu = 0; iu < res; ++iu) {
+                        const float fu = (static_cast<float>(iu) + 0.5f) / static_cast<float>(res);
+                        const ExactSdfHit hit = exact.query(
+                            slice.origin[0] + fu * slice.u_vec[0] + fv * slice.v_vec[0],
+                            slice.origin[1] + fu * slice.u_vec[1] + fv * slice.v_vec[1],
+                            slice.origin[2] + fu * slice.u_vec[2] + fv * slice.v_vec[2]);
+                        sliceValues[rowOff + iu] = hit.valid
+                            ? static_cast<float>(exact.filamentSlotForTriangle(hit.triIdx))
+                            : 0.0f;
+                        sliceSdfValues[rowOff + iu] = hit.signedDist;
+                    }
+                }
+            });
+        commitSliceBuffers();
+        return slice;
+    }
+
+    const ExactMeshSdf* sliceExactSdf =
+        (rec.exactSdf && !rec.exactSdf->empty()) ? rec.exactSdf.get() : nullptr;
+    tbb::parallel_for(
+        tbb::blocked_range<std::uint32_t>(0, res),
+        [&](const tbb::blocked_range<std::uint32_t>& r) {
+            auto localAcc = grid.getConstAccessor();
+            openvdb::tools::GridSampler<openvdb::FloatGrid::ConstAccessor, openvdb::tools::BoxSampler>
+                localSampler(localAcc, grid.transform());
+            auto localSdfAcc = sdfGridPtr->getConstAccessor();
+            openvdb::tools::GridSampler<openvdb::FloatGrid::ConstAccessor, openvdb::tools::BoxSampler>
+                localSdfSampler(localSdfAcc, sdfGridPtr->transform());
+            auto localCoarseFieldAcc = fallbackFieldGrid->getConstAccessor();
+            openvdb::tools::GridSampler<openvdb::FloatGrid::ConstAccessor, openvdb::tools::BoxSampler>
+                localCoarseFieldSampler(localCoarseFieldAcc, fallbackFieldGrid->transform());
+            auto localCoarseSdfAcc = fallbackSdfGrid->getConstAccessor();
+            openvdb::tools::GridSampler<openvdb::FloatGrid::ConstAccessor, openvdb::tools::BoxSampler>
+                localCoarseSdfSampler(localCoarseSdfAcc, fallbackSdfGrid->transform());
+
+            for (std::uint32_t iv = r.begin(); iv != r.end(); ++iv) {
+                const float fv = (static_cast<float>(iv) + 0.5f) / static_cast<float>(res);
+                const std::size_t rowOff = static_cast<std::size_t>(iv) * res;
+                for (std::uint32_t iu = 0; iu < res; ++iu) {
+                    const float fu = (static_cast<float>(iu) + 0.5f) / static_cast<float>(res);
+                    const openvdb::Vec3d wp(
+                        slice.origin[0] + fu * slice.u_vec[0] + fv * slice.v_vec[0],
+                        slice.origin[1] + fu * slice.u_vec[1] + fv * slice.v_vec[1],
+                        slice.origin[2] + fu * slice.u_vec[2] + fv * slice.v_vec[2]);
+                    if (sliceExactSdf != nullptr) {
+                        const float exactD = sliceExactSdf->signedDistance(
+                            static_cast<float>(wp.x()),
+                            static_cast<float>(wp.y()),
+                            static_cast<float>(wp.z()));
+                        sliceSdfValues[rowOff + iu] = exactD;
+                        if (rec.isMultiResolution && coarseSdfPtr != nullptr &&
+                            (exactD <= fineInnerCutoff || exactD >= fineOuterCutoff)) {
+                            sliceValues[rowOff + iu] = localCoarseFieldSampler.wsSample(wp);
+                        } else {
+                            sliceValues[rowOff + iu] = localSampler.wsSample(wp);
+                        }
+                    } else {
+                        const float fSdf = localSdfSampler.wsSample(wp);
+                        if (rec.isMultiResolution && coarseSdfPtr != nullptr &&
+                            (fSdf <= fineInnerCutoff || fSdf >= fineOuterCutoff)) {
+                            sliceValues[rowOff + iu] = localCoarseFieldSampler.wsSample(wp);
+                            sliceSdfValues[rowOff + iu] = localCoarseSdfSampler.wsSample(wp);
+                        } else {
+                            sliceValues[rowOff + iu] = localSampler.wsSample(wp);
+                            sliceSdfValues[rowOff + iu] = fSdf;
+                        }
+                    }
+                }
+            }
+        });
+    commitSliceBuffers();
 
     return slice;
 }
@@ -10528,6 +10170,8 @@ SelectedIsosurfacesResult SlicerBackend::selectSlicingIsosurfaces(
     const openvdb::Vec3SGrid* toolAxisPtr = rec.toolAxisGrid.get();
     const openvdb::Vec3SGrid* coarseToolAxisPtr =
         useDualGridExtraction ? rec.coarseToolAxisGrid.get() : nullptr;
+    const ExactMeshSdf* exactSdfPtr =
+        (rec.exactSdf && !rec.exactSdf->empty()) ? rec.exactSdf.get() : nullptr;
 
     tbb::parallel_for(
         tbb::blocked_range<std::size_t>(0, numLayers),
@@ -10612,8 +10256,18 @@ SelectedIsosurfacesResult SlicerBackend::selectSlicingIsosurfaces(
                     const openvdb::Vec3d pM(wp.x() - dx, wp.y() - dy, wp.z() - dz);
                     const float tP = activeEik.wsSample(pP);
                     const float tM = activeEik.wsSample(pM);
-                    const bool inP = activeSdf.wsSample(pP) <= sdfCut;
-                    const bool inM = activeSdf.wsSample(pM) <= sdfCut;
+                    const bool inP = (exactSdfPtr != nullptr)
+                        ? (exactSdfPtr->signedDistance(
+                               static_cast<float>(pP.x()),
+                               static_cast<float>(pP.y()),
+                               static_cast<float>(pP.z())) <= sdfCut)
+                        : (activeSdf.wsSample(pP) <= sdfCut);
+                    const bool inM = (exactSdfPtr != nullptr)
+                        ? (exactSdfPtr->signedDistance(
+                               static_cast<float>(pM.x()),
+                               static_cast<float>(pM.y()),
+                               static_cast<float>(pM.z())) <= sdfCut)
+                        : (activeSdf.wsSample(pM) <= sdfCut);
                     if (inP && inM) {
                         return (tP - tM) / (2.0f * h);
                     }
@@ -10633,6 +10287,12 @@ SelectedIsosurfacesResult SlicerBackend::selectSlicingIsosurfaces(
             };
 
             auto sampleCompositeSdf = [&](const openvdb::Vec3d& wp) -> float {
+                if (exactSdfPtr != nullptr) {
+                    return exactSdfPtr->signedDistance(
+                        static_cast<float>(wp.x()),
+                        static_cast<float>(wp.y()),
+                        static_cast<float>(wp.z()));
+                }
                 float baseSdf = 0.0f;
                 bool usedFineGrid = false;
                 if (!useDualGridExtraction) {
@@ -10645,64 +10305,6 @@ SelectedIsosurfacesResult SlicerBackend::selectSlicingIsosurfaces(
                     } else {
                         baseSdf = fSdf;
                         usedFineGrid = true;
-                    }
-                }
-
-                // Compensate for Jensen's positive trilinear interpolation bias across thin curved
-                // walls (where \phi_sdf forms a V-shaped medial valley whose slopes have opposite
-                // signs on either side of the wall). Monotonic single-sided boundaries of thick
-                // parts have identical slope signs on both sides and are completely unaffected.
-                if (usedFineGrid &&
-                    baseSdf > -0.50f * fineVoxelSize &&
-                    baseSdf < 0.90f * fineVoxelSize) {
-                    const openvdb::Vec3d idxPt = fineSdfGrid.transform().worldToIndex(wp);
-                    const openvdb::Coord c = fineSdfGrid.transform().worldToIndexCellCentered(wp);
-                    const float cSdf = fineSdfAcc.getValue(c);
-                    const float slopeThresh = 0.15f * fineVoxelSize;
-                    float maxValleyCorr = 0.0f;
-
-                    auto evalAxisValleyCorr = [&](int axis, double coordVal) {
-                        const int i0 = static_cast<int>(std::floor(coordVal));
-                        const float f = static_cast<float>(coordVal - static_cast<double>(i0));
-                        auto coordAt = [&](int idxAlongAxis) -> openvdb::Coord {
-                            if (axis == 0) return openvdb::Coord(idxAlongAxis, c.y(), c.z());
-                            if (axis == 1) return openvdb::Coord(c.x(), idxAlongAxis, c.z());
-                            return openvdb::Coord(c.x(), c.y(), idxAlongAxis);
-                        };
-                        const float sM1 = fineSdfAcc.getValue(coordAt(i0 - 1));
-                        const float s0  = fineSdfAcc.getValue(coordAt(i0));
-                        const float s1  = fineSdfAcc.getValue(coordAt(i0 + 1));
-                        const float s2  = fineSdfAcc.getValue(coordAt(i0 + 2));
-                        const float gL = s0 - sM1;
-                        const float gR = s2 - s1;
-                        if (gL < -slopeThresh && gR > slopeThresh) {
-                            const float sLin = (1.0f - f) * s0 + f * s1;
-                            const float sVal = std::max(s0 + f * gL, s1 - (1.0f - f) * gR);
-                            if (sVal < sLin) {
-                                maxValleyCorr = std::max(maxValleyCorr, sLin - sVal);
-                            }
-                        }
-                    };
-
-                    evalAxisValleyCorr(0, idxPt.x());
-                    evalAxisValleyCorr(1, idxPt.y());
-                    evalAxisValleyCorr(2, idxPt.z());
-
-                    const float valleyMargin = cSdf + slopeThresh;
-                    const bool isCellValley =
-                        (cSdf < baseSdf) &&
-                        ((fineSdfAcc.getValue(c.offsetBy(-1, 0, 0)) > valleyMargin &&
-                          fineSdfAcc.getValue(c.offsetBy(1, 0, 0)) > valleyMargin) ||
-                         (fineSdfAcc.getValue(c.offsetBy(0, -1, 0)) > valleyMargin &&
-                          fineSdfAcc.getValue(c.offsetBy(0, 1, 0)) > valleyMargin) ||
-                         (fineSdfAcc.getValue(c.offsetBy(0, 0, -1)) > valleyMargin &&
-                          fineSdfAcc.getValue(c.offsetBy(0, 0, 1)) > valleyMargin));
-                    if (isCellValley) {
-                        maxValleyCorr = std::max(maxValleyCorr, 0.65f * (baseSdf - cSdf));
-                    }
-
-                    if (maxValleyCorr > 0.0f) {
-                        baseSdf -= std::min(maxValleyCorr, 0.70f * fineVoxelSize);
                     }
                 }
                 return baseSdf;
@@ -11102,7 +10704,7 @@ SelectedIsosurfacesResult SlicerBackend::selectSlicingIsosurfaces(
 
                         for (std::size_t i = 0; i < verts.size(); ++i) {
                             const openvdb::Vec3d wp0(verts[i].x, verts[i].y, verts[i].z);
-                            const float fSdf = fineSdfSampler.wsSample(wp0);
+                            const float fSdf = sampleCompositeSdf(wp0);
                             if (fSdf <= fineInnerCutoff || fSdf >= 2.0f * fineVoxelSize) {
                                 continue;
                             }
@@ -11439,20 +11041,30 @@ SelectedIsosurfacesResult SlicerBackend::selectSlicingIsosurfaces(
                         const float minValleyEdgeSq =
                             (0.30f * fineVoxelSize) * (0.30f * fineVoxelSize);
 
+                        std::vector<float> segHits;
                         auto considerValleyEdge = [&](std::uint32_t u, std::uint32_t v) {
                             const std::uint32_t lo = std::min(u, v);
                             const std::uint32_t hi = std::max(u, v);
                             const float dLo = vertSdf[lo];
                             const float dHi = vertSdf[hi];
                             if (dLo <= 0.0f || dHi <= 0.0f ||
-                                std::min(dLo, dHi) > maxEndpointSdf) {
+                                (exactSdfPtr == nullptr && std::min(dLo, dHi) > maxEndpointSdf)) {
                                 return;
                             }
                             const float edx = verts[hi].x - verts[lo].x;
                             const float edy = verts[hi].y - verts[lo].y;
                             const float edz = verts[hi].z - verts[lo].z;
-                            if (edx * edx + edy * edy + edz * edz < minValleyEdgeSq) {
+                            const float edgeLenSq = edx * edx + edy * edy + edz * edz;
+                            if (edgeLenSq < minValleyEdgeSq) {
                                 return;
+                            }
+                            // Exact triangle-inequality fast reject: an edge cannot touch or enter
+                            // the solid if the sum of endpoint distances exceeds the edge length.
+                            if (exactSdfPtr != nullptr) {
+                                const float edgeLen = std::sqrt(edgeLenSq);
+                                if (dLo + dHi > edgeLen + 1.0e-4f) {
+                                    return;
+                                }
                             }
                             const std::uint64_t key =
                                 (static_cast<std::uint64_t>(lo) << 32) |
@@ -11462,26 +11074,59 @@ SelectedIsosurfacesResult SlicerBackend::selectSlicingIsosurfaces(
                             }
 
                             const float minEndpointSdf = std::min(dLo, dHi);
-                            const openvdb::Vec3d wpMid(
-                                verts[lo].x + 0.50f * edx,
-                                verts[lo].y + 0.50f * edy,
-                                verts[lo].z + 0.50f * edz);
-                            const float sMid = sampleUndersideSafeCoreSdf(wpMid);
                             float bestT = 0.50f;
-                            float bestSdf = std::min(minEndpointSdf, sMid);
+                            float bestSdf = minEndpointSdf;
 
-                            // Only probe quarter-points (0.25, 0.75) if the midpoint is dipping
-                            // below the lower endpoint or already near the wall boundary.
-                            if (sMid < minEndpointSdf || minEndpointSdf < 0.85f * fineVoxelSize) {
-                                for (const float tCand : {0.25f, 0.75f}) {
-                                    const openvdb::Vec3d wpCand(
-                                        verts[lo].x + tCand * edx,
-                                        verts[lo].y + tCand * edy,
-                                        verts[lo].z + tCand * edz);
-                                    const float sCand = sampleUndersideSafeCoreSdf(wpCand);
-                                    if (sCand < bestSdf) {
-                                        bestSdf = sCand;
-                                        bestT = tCand;
+                            if (exactSdfPtr != nullptr) {
+                                const std::array<float, 3> pLo{verts[lo].x, verts[lo].y, verts[lo].z};
+                                const std::array<float, 3> pHi{verts[hi].x, verts[hi].y, verts[hi].z};
+                                exactSdfPtr->findAllSegmentHits(pLo, pHi, segHits);
+                                if (segHits.size() >= 2) {
+                                    for (std::size_t h = 0; h + 1 < segHits.size(); ++h) {
+                                        const float tMid = 0.5f * (segHits[h] + segHits[h + 1]);
+                                        const openvdb::Vec3d wpCand(
+                                            verts[lo].x + tMid * edx,
+                                            verts[lo].y + tMid * edy,
+                                            verts[lo].z + tMid * edz);
+                                        const float sCand = sampleUndersideSafeCoreSdf(wpCand);
+                                        if (sCand < bestSdf) {
+                                            bestSdf = sCand;
+                                            bestT = tMid;
+                                        }
+                                    }
+                                }
+                                if (bestSdf > 0.0f && segHits.size() < 2) {
+                                    const openvdb::Vec3d wpMid(
+                                        verts[lo].x + 0.50f * edx,
+                                        verts[lo].y + 0.50f * edy,
+                                        verts[lo].z + 0.50f * edz);
+                                    const float sMid = sampleUndersideSafeCoreSdf(wpMid);
+                                    if (sMid < bestSdf) {
+                                        bestSdf = sMid;
+                                        bestT = 0.50f;
+                                    }
+                                }
+                            } else {
+                                const openvdb::Vec3d wpMid(
+                                    verts[lo].x + 0.50f * edx,
+                                    verts[lo].y + 0.50f * edy,
+                                    verts[lo].z + 0.50f * edz);
+                                const float sMid = sampleUndersideSafeCoreSdf(wpMid);
+                                bestSdf = std::min(minEndpointSdf, sMid);
+
+                                // Only probe quarter-points (0.25, 0.75) if the midpoint is dipping
+                                // below the lower endpoint or already near the wall boundary.
+                                if (sMid < minEndpointSdf || minEndpointSdf < 0.85f * fineVoxelSize) {
+                                    for (const float tCand : {0.25f, 0.75f}) {
+                                        const openvdb::Vec3d wpCand(
+                                            verts[lo].x + tCand * edx,
+                                            verts[lo].y + tCand * edy,
+                                            verts[lo].z + tCand * edz);
+                                        const float sCand = sampleUndersideSafeCoreSdf(wpCand);
+                                        if (sCand < bestSdf) {
+                                            bestSdf = sCand;
+                                            bestT = tCand;
+                                        }
                                     }
                                 }
                             }
@@ -11634,9 +11279,63 @@ SelectedIsosurfacesResult SlicerBackend::selectSlicingIsosurfaces(
                             const float dLo = (u == lo) ? dU : dV;
                             const float dHi = (u == lo) ? dV : dU;
                             const float denom = dHi - dLo;
-                            const float t = (std::abs(denom) > 1.0e-8f)
+                            float t = (std::abs(denom) > 1.0e-8f)
                                 ? std::clamp(-dLo / denom, 0.0f, 1.0f)
                                 : 0.5f;
+                            if (exactSdfPtr != nullptr) {
+                                const RenderVertex& vLo = verts[lo];
+                                const RenderVertex& vHi = verts[hi];
+                                const float edx = vHi.x - vLo.x;
+                                const float edy = vHi.y - vLo.y;
+                                const float edz = vHi.z - vLo.z;
+                                const float edgeLen = std::sqrt(edx * edx + edy * edy + edz * edz);
+                                bool exactResolved = false;
+                                if (sdfLimit == 0.0f && !anyPatchEligibleForLayer) {
+                                    const std::array<float, 3> pLo{vLo.x, vLo.y, vLo.z};
+                                    const std::array<float, 3> pHi{vHi.x, vHi.y, vHi.z};
+                                    float tHit = 0.0f;
+                                    if (exactSdfPtr->intersectSegment(pLo, pHi, tHit)) {
+                                        const openvdb::Vec3d wpHit(
+                                            vLo.x + tHit * edx,
+                                            vLo.y + tHit * edy,
+                                            vLo.z + tHit * edz);
+                                        if (std::abs(sampleUndersideSafeCoreSdf(wpHit)) <= 1.0e-4f) {
+                                            t = tHit;
+                                            exactResolved = true;
+                                        }
+                                    }
+                                }
+                                if (!exactResolved && edgeLen > 1.0e-5f) {
+                                    float loT = 0.0f, hiT = 1.0f;
+                                    float fLo = dLo, fHi = dHi;
+                                    for (int iter = 0; iter < 6; ++iter) {
+                                        const float df = fHi - fLo;
+                                        float midT = (std::abs(df) > 1.0e-8f)
+                                            ? (loT - fLo * (hiT - loT) / df)
+                                            : (0.5f * (loT + hiT));
+                                        if (midT <= loT + 0.05f * (hiT - loT) ||
+                                            midT >= hiT - 0.05f * (hiT - loT)) {
+                                            midT = 0.5f * (loT + hiT);
+                                        }
+                                        const openvdb::Vec3d wpMid(
+                                            vLo.x + midT * edx,
+                                            vLo.y + midT * edy,
+                                            vLo.z + midT * edz);
+                                        const float fMid = sampleUndersideSafeCoreSdf(wpMid) - sdfLimit;
+                                        t = midT;
+                                        if (std::abs(fMid) <= 1.0e-4f || (hiT - loT) * edgeLen <= 1.0e-4f) {
+                                            break;
+                                        }
+                                        if ((fLo <= 0.0f && fMid <= 0.0f) || (fLo > 0.0f && fMid > 0.0f)) {
+                                            loT = midT;
+                                            fLo = fMid;
+                                        } else {
+                                            hiT = midT;
+                                            fHi = fMid;
+                                        }
+                                    }
+                                }
+                            }
                             const RenderVertex cv = lerpVertex(verts[lo], verts[hi], t);
                             const auto newIdx = static_cast<std::uint32_t>(rawVertices.size());
                             rawVertices.push_back(cv);
@@ -11691,22 +11390,175 @@ SelectedIsosurfacesResult SlicerBackend::selectSlicingIsosurfaces(
 
                             const std::uint32_t vAB_in = emitCutEdgeVertex(idxA, idxB, dA, dB);
                             const std::uint32_t vAC_in = emitCutEdgeVertex(idxA, idxC, dA, dC);
-                            rawContours.push_back(ContourEdge{vAB_in, vAC_in});
 
-                            if (soloInside) {
-                                const std::uint32_t nA = emitVertex(idxA);
-                                rawIndices.push_back(nA);
-                                rawIndices.push_back(vAB_in);
-                                rawIndices.push_back(vAC_in);
-                            } else {
-                                const std::uint32_t nB = emitVertex(idxB);
-                                const std::uint32_t nC = emitVertex(idxC);
-                                rawIndices.push_back(vAB_in);
-                                rawIndices.push_back(nB);
-                                rawIndices.push_back(nC);
-                                rawIndices.push_back(vAB_in);
-                                rawIndices.push_back(nC);
-                                rawIndices.push_back(vAC_in);
+                            // Exact sharp convex & concave corner preservation on straddling triangles:
+                            // if the two exact boundary cut points sit on planes meeting at > 15 deg,
+                            // intersect those two planes with the triangle plane to recover the crisp corner K.
+                            bool emittedSharpCorner = false;
+                            if (exactSdfPtr != nullptr && sdfLimit == 0.0f) {
+                                const RenderVertex& rvAB = rawVertices[vAB_in];
+                                const RenderVertex& rvAC = rawVertices[vAC_in];
+                                const openvdb::Vec3d pAB(rvAB.x, rvAB.y, rvAB.z);
+                                const openvdb::Vec3d pAC(rvAC.x, rvAC.y, rvAC.z);
+                                const openvdb::Vec3d cutVec = pAC - pAB;
+                                const double cutLen = cutVec.length();
+                                if (cutLen > 1.0e-4) {
+                                    const ExactSdfHit h1 = exactSdfPtr->query(rvAB.x, rvAB.y, rvAB.z);
+                                    const ExactSdfHit h2 = exactSdfPtr->query(rvAC.x, rvAC.y, rvAC.z);
+                                    if (h1.valid && h2.valid &&
+                                        std::abs(h1.signedDist) <= 0.015f &&
+                                        std::abs(h2.signedDist) <= 0.015f) {
+                                        const openvdb::Vec3d n1(h1.outwardNormal[0], h1.outwardNormal[1], h1.outwardNormal[2]);
+                                        const openvdb::Vec3d n2(h2.outwardNormal[0], h2.outwardNormal[1], h2.outwardNormal[2]);
+                                        const double n1n2 = n1.dot(n2);
+                                        if (n1n2 < 0.9659 && n1n2 > -0.95) {
+                                            const openvdb::Vec3d pA(verts[idxA].x, verts[idxA].y, verts[idxA].z);
+                                            const openvdb::Vec3d pB(verts[idxB].x, verts[idxB].y, verts[idxB].z);
+                                            const openvdb::Vec3d pC(verts[idxC].x, verts[idxC].y, verts[idxC].z);
+                                            const openvdb::Vec3d triCross = (pB - pA).cross(pC - pA);
+                                            const double triCrossLen = triCross.length();
+                                            if (triCrossLen > 1.0e-10) {
+                                                const openvdb::Vec3d nTri = triCross / triCrossLen;
+                                                const openvdb::Vec3d c23 = n2.cross(nTri);
+                                                const double det = n1.dot(c23);
+                                                if (std::abs(det) >= 0.08) {
+                                                    const double r1 = n1.dot(pAB);
+                                                    const double r2 = n2.dot(pAC);
+                                                    const double r3 = nTri.dot(pAB);
+                                                    const openvdb::Vec3d pK =
+                                                        (c23 * r1 + nTri.cross(n1) * r2 + n1.cross(n2) * r3) / det;
+                                                    const openvdb::Vec3d midCut = 0.5 * (pAB + pAC);
+                                                    const double dKMid = (pK - midCut).length();
+                                                    const double dKAB = (pK - pAB).length();
+                                                    const double dKAC = (pK - pAC).length();
+                                                    const float maxCornerErr = std::min(0.02f, 0.08f * fineVoxelSize);
+                                                    if (dKMid <= 1.25 * cutLen && dKAB > 1.0e-4 && dKAC > 1.0e-4 &&
+                                                        std::abs(exactSdfPtr->signedDistance(
+                                                            static_cast<float>(pK.x()),
+                                                            static_cast<float>(pK.y()),
+                                                            static_cast<float>(pK.z()))) <= maxCornerErr &&
+                                                        (pl.isFirstLayer ||
+                                                         sampleUndersideSafeCoreSdf(pK) <= 0.02f)) {
+                                                        auto signedAreaPos = [&](const openvdb::Vec3d& q0,
+                                                                                 const openvdb::Vec3d& q1,
+                                                                                 const openvdb::Vec3d& q2) -> bool {
+                                                            return ((q1 - q0).cross(q2 - q0)).dot(nTri) > 1.0e-10;
+                                                        };
+                                                        RenderVertex rvK{};
+                                                        rvK.x = static_cast<float>(pK.x());
+                                                        rvK.y = static_cast<float>(pK.y());
+                                                        rvK.z = static_cast<float>(pK.z());
+                                                        rvK.nx = rvAB.nx + rvAC.nx;
+                                                        rvK.ny = rvAB.ny + rvAC.ny;
+                                                        rvK.nz = rvAB.nz + rvAC.nz;
+                                                        const float nKLen = std::sqrt(
+                                                            rvK.nx * rvK.nx + rvK.ny * rvK.ny + rvK.nz * rvK.nz);
+                                                        if (nKLen > 1.0e-6f) {
+                                                            rvK.nx /= nKLen;
+                                                            rvK.ny /= nKLen;
+                                                            rvK.nz /= nKLen;
+                                                        } else {
+                                                            rvK.nz = 1.0f;
+                                                        }
+
+                                                        if (soloInside) {
+                                                            if (signedAreaPos(pAB, pK, pAC) &&
+                                                                signedAreaPos(pA, pAB, pAC)) {
+                                                                const std::uint32_t vK = static_cast<std::uint32_t>(rawVertices.size());
+                                                                rawVertices.push_back(rvK);
+                                                                const std::uint32_t nA = emitVertex(idxA);
+                                                                rawIndices.push_back(nA);
+                                                                rawIndices.push_back(vAB_in);
+                                                                rawIndices.push_back(vAC_in);
+                                                                rawIndices.push_back(vAB_in);
+                                                                rawIndices.push_back(vK);
+                                                                rawIndices.push_back(vAC_in);
+                                                                rawContours.push_back(ContourEdge{vAB_in, vK});
+                                                                rawContours.push_back(ContourEdge{vK, vAC_in});
+                                                                emittedSharpCorner = true;
+                                                            } else if (signedAreaPos(pA, pAB, pK) &&
+                                                                       signedAreaPos(pA, pK, pAC) &&
+                                                                       signedAreaPos(pAB, pAC, pK)) {
+                                                                const std::uint32_t vK = static_cast<std::uint32_t>(rawVertices.size());
+                                                                rawVertices.push_back(rvK);
+                                                                const std::uint32_t nA = emitVertex(idxA);
+                                                                rawIndices.push_back(nA);
+                                                                rawIndices.push_back(vAB_in);
+                                                                rawIndices.push_back(vK);
+                                                                rawIndices.push_back(nA);
+                                                                rawIndices.push_back(vK);
+                                                                rawIndices.push_back(vAC_in);
+                                                                rawContours.push_back(ContourEdge{vAB_in, vK});
+                                                                rawContours.push_back(ContourEdge{vK, vAC_in});
+                                                                emittedSharpCorner = true;
+                                                            }
+                                                        } else {
+                                                            if (signedAreaPos(pAC, pK, pAB) &&
+                                                                signedAreaPos(pAB, pB, pC) &&
+                                                                signedAreaPos(pAB, pC, pAC)) {
+                                                                const std::uint32_t vK = static_cast<std::uint32_t>(rawVertices.size());
+                                                                rawVertices.push_back(rvK);
+                                                                const std::uint32_t nB = emitVertex(idxB);
+                                                                const std::uint32_t nC = emitVertex(idxC);
+                                                                rawIndices.push_back(vAB_in);
+                                                                rawIndices.push_back(nB);
+                                                                rawIndices.push_back(nC);
+                                                                rawIndices.push_back(vAB_in);
+                                                                rawIndices.push_back(nC);
+                                                                rawIndices.push_back(vAC_in);
+                                                                rawIndices.push_back(vAC_in);
+                                                                rawIndices.push_back(vK);
+                                                                rawIndices.push_back(vAB_in);
+                                                                rawContours.push_back(ContourEdge{vAB_in, vK});
+                                                                rawContours.push_back(ContourEdge{vK, vAC_in});
+                                                                emittedSharpCorner = true;
+                                                            } else if (signedAreaPos(pAB, pB, pK) &&
+                                                                       signedAreaPos(pB, pC, pK) &&
+                                                                       signedAreaPos(pC, pAC, pK)) {
+                                                                const std::uint32_t vK = static_cast<std::uint32_t>(rawVertices.size());
+                                                                rawVertices.push_back(rvK);
+                                                                const std::uint32_t nB = emitVertex(idxB);
+                                                                const std::uint32_t nC = emitVertex(idxC);
+                                                                rawIndices.push_back(vAB_in);
+                                                                rawIndices.push_back(nB);
+                                                                rawIndices.push_back(vK);
+                                                                rawIndices.push_back(nB);
+                                                                rawIndices.push_back(nC);
+                                                                rawIndices.push_back(vK);
+                                                                rawIndices.push_back(nC);
+                                                                rawIndices.push_back(vAC_in);
+                                                                rawIndices.push_back(vK);
+                                                                rawContours.push_back(ContourEdge{vAB_in, vK});
+                                                                rawContours.push_back(ContourEdge{vK, vAC_in});
+                                                                emittedSharpCorner = true;
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            if (!emittedSharpCorner) {
+                                rawContours.push_back(ContourEdge{vAB_in, vAC_in});
+
+                                if (soloInside) {
+                                    const std::uint32_t nA = emitVertex(idxA);
+                                    rawIndices.push_back(nA);
+                                    rawIndices.push_back(vAB_in);
+                                    rawIndices.push_back(vAC_in);
+                                } else {
+                                    const std::uint32_t nB = emitVertex(idxB);
+                                    const std::uint32_t nC = emitVertex(idxC);
+                                    rawIndices.push_back(vAB_in);
+                                    rawIndices.push_back(nB);
+                                    rawIndices.push_back(nC);
+                                    rawIndices.push_back(vAB_in);
+                                    rawIndices.push_back(nC);
+                                    rawIndices.push_back(vAC_in);
+                                }
                             }
                         }
 
@@ -12351,6 +12203,9 @@ ObjectToolpathsResult SlicerBackend::generateObjectShellToolpaths(
         minAxialBed = rec.minZ;
     }
 
+    const ExactMeshSdf* exactSdfPtr =
+        (rec.exactSdf && !rec.exactSdf->empty()) ? rec.exactSdf.get() : nullptr;
+
     ObjectToolpathsResult res = generateShellToolpathsForLayers(
         selectedLayers,
         *sdfIt->second,
@@ -12369,10 +12224,11 @@ ObjectToolpathsResult SlicerBackend::generateObjectShellToolpaths(
         impl_->gravityDirectionBed,
         &activeTool,
         minAxialBed,
-        filamentSlotPtr,
-        coarseFilamentSlotPtr,
+        exactSdfPtr != nullptr ? nullptr : filamentSlotPtr,
+        exactSdfPtr != nullptr ? nullptr : coarseFilamentSlotPtr,
         impl_->bedTiltsWithRotaryAxes,
-        rec.cachedSkinToolAxisGrid.get());
+        rec.cachedSkinToolAxisGrid.get(),
+        exactSdfPtr);
 
     // Step 2: Generate Support Base (`feature_kind = 7`) and Support Interface (`feature_kind = 8`)
     // toolpaths for unreachable order-field regions projected along gravity `+\hat{g}_{bed}`
@@ -12456,6 +12312,12 @@ ObjectToolpathsResult SlicerBackend::generateObjectShellToolpaths(
             ? std::max(fineSdfBg, static_cast<float>(coarseSdfPtr->background()))
             : fineSdfBg;
         auto samplePartSdf = [&](const openvdb::Vec3d& wp) -> float {
+            if (exactSdfPtr != nullptr) {
+                return exactSdfPtr->signedDistance(
+                    static_cast<float>(wp.x()),
+                    static_cast<float>(wp.y()),
+                    static_cast<float>(wp.z()));
+            }
             const float fVal = sdfSampler.wsSample(wp);
             if (coarseSdfSamplerPtr) {
                 if (rec.fineShellInnerDepthMm > 0.0f &&
@@ -12640,23 +12502,41 @@ ObjectToolpathsResult SlicerBackend::generateObjectShellToolpaths(
                     isRoofContactZone)) {
                 return false;
             }
-            const float sHere = samplePartSdf(openvdb::Vec3d(pBed[0], pBed[1], pBed[2]));
+            float sHere = 0.0f;
+            float gu = 0.0f, gv = 0.0f, gh = 0.0f;
+            float gNorm = 0.0f;
             const float minRoofClearance = std::min(0.75f * zGapMm, xyGapMm);
-            if (sHere < minRoofClearance) {
-                return false;
-            }
             const float reqHoriz = xyGapMm + 0.5f * lineWidthMm + extraHorizR;
-            if (sHere >= reqHoriz) {
-                return true;
+            if (exactSdfPtr != nullptr) {
+                const ExactSdfHit hit = exactSdfPtr->query(pBed[0], pBed[1], pBed[2]);
+                sHere = hit.signedDist;
+                if (sHere < minRoofClearance) {
+                    return false;
+                }
+                if (sHere >= reqHoriz) {
+                    return true;
+                }
+                if (hit.valid) {
+                    const auto& n = hit.outwardNormal;
+                    gu = n[0] * tU[0] + n[1] * tU[1] + n[2] * tU[2];
+                    gv = n[0] * tV[0] + n[1] * tV[1] + n[2] * tV[2];
+                    gh = n[0] * uUp[0] + n[1] * uUp[1] + n[2] * uUp[2];
+                    gNorm = std::sqrt(gu * gu + gv * gv + gh * gh);
+                }
+            } else {
+                sHere = samplePartSdf(openvdb::Vec3d(pBed[0], pBed[1], pBed[2]));
+                if (sHere < minRoofClearance) {
+                    return false;
+                }
+                if (sHere >= reqHoriz) {
+                    return true;
+                }
+                const float eps = std::max(0.5f * dx, 0.25f);
+                gu = sampleSdfAtUVH(uVal + eps, vVal, hVal) - sampleSdfAtUVH(uVal - eps, vVal, hVal);
+                gv = sampleSdfAtUVH(uVal, vVal + eps, hVal) - sampleSdfAtUVH(uVal, vVal - eps, hVal);
+                gh = sampleSdfAtUVH(uVal, vVal, hVal + eps) - sampleSdfAtUVH(uVal, vVal, hVal - eps);
+                gNorm = std::sqrt(gu * gu + gv * gv + gh * gh);
             }
-            const float eps = std::max(0.5f * dx, 0.25f);
-            const float gu =
-                sampleSdfAtUVH(uVal + eps, vVal, hVal) - sampleSdfAtUVH(uVal - eps, vVal, hVal);
-            const float gv =
-                sampleSdfAtUVH(uVal, vVal + eps, hVal) - sampleSdfAtUVH(uVal, vVal - eps, hVal);
-            const float gh =
-                sampleSdfAtUVH(uVal, vVal, hVal + eps) - sampleSdfAtUVH(uVal, vVal, hVal - eps);
-            const float gNorm = std::sqrt(gu * gu + gv * gv + gh * gh);
             if (gNorm <= 1.0e-5f) {
                 return isRoofContactZone && (sHere >= minRoofClearance);
             }
@@ -12995,6 +12875,9 @@ ObjectToolpathsResult SlicerBackend::generateObjectShellToolpaths(
                 // start steering around lower part ledges well before colliding with them,
                 // without mistaking the overhang ceiling above `nodeRoofH` for a lateral wall.
                 auto normalizeOpenAirSdf = [&](float rawSdf, float reqClearance) -> float {
+                    if (exactSdfPtr != nullptr) {
+                        return rawSdf;
+                    }
                     if (rawSdf >= 0.82f * maxExteriorSdfBg || rawSdf >= 0.85f * fineSdfBg) {
                         return std::max(rawSdf, reqClearance + 3.5f);
                     }
@@ -13055,19 +12938,33 @@ ObjectToolpathsResult SlicerBackend::generateObjectShellToolpaths(
                             if (!onBedOnly && sLook < reqClearance) {
                                 // When `on_bed_only == false`, an upward-facing horizontal shelf is
                                 // a valid landing floor rather than an obstacle to dodge.
-                                const float epsG = std::max(0.5f * dx, 0.35f);
-                                const float gh =
-                                    sampleSdfAtUVH(uCand, vCand, hProbe + epsG) -
-                                    sampleSdfAtUVH(uCand, vCand, hProbe - epsG);
-                                const float gu =
-                                    sampleSdfAtUVH(uCand + epsG, vCand, hProbe) -
-                                    sampleSdfAtUVH(uCand - epsG, vCand, hProbe);
-                                const float gv =
-                                    sampleSdfAtUVH(uCand, vCand + epsG, hProbe) -
-                                    sampleSdfAtUVH(uCand, vCand - epsG, hProbe);
-                                const float gMag = std::sqrt(gu * gu + gv * gv + gh * gh);
-                                if (gMag > 1.0e-5f && (gh / gMag) > 0.45f) {
-                                    break;
+                                if (exactSdfPtr != nullptr) {
+                                    const auto pProbe = uvHToBed(uCand, vCand, hProbe);
+                                    const ExactSdfHit hHit = exactSdfPtr->query(pProbe[0], pProbe[1], pProbe[2]);
+                                    if (hHit.valid) {
+                                        const float nUp =
+                                            hHit.outwardNormal[0] * uUp[0] +
+                                            hHit.outwardNormal[1] * uUp[1] +
+                                            hHit.outwardNormal[2] * uUp[2];
+                                        if (nUp > 0.45f) {
+                                            break;
+                                        }
+                                    }
+                                } else {
+                                    const float epsG = std::max(0.5f * dx, 0.35f);
+                                    const float gh =
+                                        sampleSdfAtUVH(uCand, vCand, hProbe + epsG) -
+                                        sampleSdfAtUVH(uCand, vCand, hProbe - epsG);
+                                    const float gu =
+                                        sampleSdfAtUVH(uCand + epsG, vCand, hProbe) -
+                                        sampleSdfAtUVH(uCand - epsG, vCand, hProbe);
+                                    const float gv =
+                                        sampleSdfAtUVH(uCand, vCand + epsG, hProbe) -
+                                        sampleSdfAtUVH(uCand, vCand - epsG, hProbe);
+                                    const float gMag = std::sqrt(gu * gu + gv * gv + gh * gh);
+                                    if (gMag > 1.0e-5f && (gh / gMag) > 0.45f) {
+                                        break;
+                                    }
                                 }
                             }
                             minLookSdf = std::min(minLookSdf, sLook);
@@ -13308,20 +13205,35 @@ ObjectToolpathsResult SlicerBackend::generateObjectShellToolpaths(
                                     const float sProbe = sampleSdfAtUVH(node.u, node.v, hProbe);
                                     if (sProbe < reqClear && sProbe < 0.80f * probeRoofDist) {
                                         if (!onBedOnly) {
-                                            const float epsG = std::max(0.5f * dx, 0.35f);
-                                            const float gh =
-                                                sampleSdfAtUVH(node.u, node.v, hProbe + epsG) -
-                                                sampleSdfAtUVH(node.u, node.v, hProbe - epsG);
-                                            const float gu =
-                                                sampleSdfAtUVH(node.u + epsG, node.v, hProbe) -
-                                                sampleSdfAtUVH(node.u - epsG, node.v, hProbe);
-                                            const float gv =
-                                                sampleSdfAtUVH(node.u, node.v + epsG, hProbe) -
-                                                sampleSdfAtUVH(node.u, node.v - epsG, hProbe);
-                                            const float gMag = std::sqrt(gu * gu + gv * gv + gh * gh);
-                                            if (gMag > 1.0e-5f && (gh / gMag) > 0.45f) {
-                                                // Upward-facing landing floor, not an obstacle
-                                                break;
+                                            if (exactSdfPtr != nullptr) {
+                                                const auto pProbe = uvHToBed(node.u, node.v, hProbe);
+                                                const ExactSdfHit hHit = exactSdfPtr->query(pProbe[0], pProbe[1], pProbe[2]);
+                                                if (hHit.valid) {
+                                                    const float nUp =
+                                                        hHit.outwardNormal[0] * uUp[0] +
+                                                        hHit.outwardNormal[1] * uUp[1] +
+                                                        hHit.outwardNormal[2] * uUp[2];
+                                                    if (nUp > 0.45f) {
+                                                        // Upward-facing landing floor, not an obstacle
+                                                        break;
+                                                    }
+                                                }
+                                            } else {
+                                                const float epsG = std::max(0.5f * dx, 0.35f);
+                                                const float gh =
+                                                    sampleSdfAtUVH(node.u, node.v, hProbe + epsG) -
+                                                    sampleSdfAtUVH(node.u, node.v, hProbe - epsG);
+                                                const float gu =
+                                                    sampleSdfAtUVH(node.u + epsG, node.v, hProbe) -
+                                                    sampleSdfAtUVH(node.u - epsG, node.v, hProbe);
+                                                const float gv =
+                                                    sampleSdfAtUVH(node.u, node.v + epsG, hProbe) -
+                                                    sampleSdfAtUVH(node.u, node.v - epsG, hProbe);
+                                                const float gMag = std::sqrt(gu * gu + gv * gv + gh * gh);
+                                                if (gMag > 1.0e-5f && (gh / gMag) > 0.45f) {
+                                                    // Upward-facing landing floor, not an obstacle
+                                                    break;
+                                                }
                                             }
                                         }
                                         hBlocked = hProbe;
@@ -14356,6 +14268,52 @@ ObjectToolpathsResult SlicerBackend::generateObjectShellToolpaths(
                     }
                 }
 
+                // Enforce smooth top-down radius expansion (`s[k].radius <= s[k-1].radius + maxDrStep`)
+                // so no hollow trunk wall ever cliffs inward over an unsupported hollow interior below.
+                // Because `s[k]` is only ever reduced toward `s[k-1]`, both bottom-up monotonicity
+                // (`s[k-1].radius <= s[k].radius`) and all part-clearance invariants are strictly preserved.
+                for (auto& br : treeBranches) {
+                    const std::size_t m = br.stations.size();
+                    if (m < 2) {
+                        continue;
+                    }
+                    for (std::size_t k = 1; k < m; ++k) {
+                        const float dhSeg = std::max(0.0f, br.stations[k - 1].h - br.stations[k].h);
+                        const float maxDrStep = std::max(0.42f * dhSeg * tanBranchMax, 0.35f * lineWidthMm);
+                        const float maxAllowedR = br.stations[k - 1].radius + maxDrStep;
+                        if (br.stations[k].radius > maxAllowedR) {
+                            br.stations[k].radius = maxAllowedR;
+                        }
+                    }
+                }
+                for (auto& br : treeBranches) {
+                    if (br.stations.size() < 2) {
+                        continue;
+                    }
+                    if (br.mergedIntoBranch >= 0 &&
+                        static_cast<std::size_t>(br.mergedIntoBranch) < treeBranches.size()) {
+                        const auto& parentBr =
+                            treeBranches[static_cast<std::size_t>(br.mergedIntoBranch)];
+                        const float hMerge = br.stations.back().h;
+                        for (std::size_t pk = 0; pk + 1 < parentBr.stations.size(); ++pk) {
+                            const auto& ps0 = parentBr.stations[pk];
+                            const auto& ps1 = parentBr.stations[pk + 1];
+                            if (hMerge <= ps0.h + 1.0e-4f && hMerge >= ps1.h - 1.0e-4f) {
+                                const float denom = std::max(1.0e-5f, ps0.h - ps1.h);
+                                const float t = std::clamp((ps0.h - hMerge) / denom, 0.0f, 1.0f);
+                                const float parentR = ps0.radius + t * (ps1.radius - ps0.radius);
+                                br.stations.back().radius =
+                                    std::min(br.stations.back().radius, parentR);
+                                break;
+                            }
+                        }
+                        for (std::size_t k = br.stations.size() - 1; k > 0; --k) {
+                            br.stations[k - 1].radius =
+                                std::min(br.stations[k - 1].radius, br.stations[k].radius);
+                        }
+                    }
+                }
+
                 // If `onBedOnly` is enabled, discard any stub branch that became trapped in an
                 // internal pocket and neither reached the build plate (`h == 0`) nor merged into a
                 // trunk that reached the build plate.
@@ -14567,9 +14525,12 @@ ObjectToolpathsResult SlicerBackend::generateObjectShellToolpaths(
                                 d.roofH = br.roofH;
                                 d.floorH = br.floorH;
                                 d.groundedOnBed = br.groundedOnBed;
+                                const float forkLeadLayers = std::max(
+                                    4.5f,
+                                    std::ceil(d.radius / std::max(0.40f, lineWidthMm)) + 1.5f);
                                 for (const float hFork : br.forkHeights) {
                                     if (hFork > bedInterfaceBandMm + 1.5f * effectiveStepH &&
-                                        hLayer >= hFork - 4.5f * effectiveStepH - 1.0e-4f &&
+                                        hLayer >= hFork - forkLeadLayers * effectiveStepH - 1.0e-4f &&
                                         hLayer <= hFork + 2.0f * effectiveStepH + 1.0e-4f) {
                                         d.hasForkDiaphragm = true;
                                         break;
@@ -14743,15 +14704,141 @@ ObjectToolpathsResult SlicerBackend::generateObjectShellToolpaths(
                         diskOuterR[i] = diskIsBedIntf[i] ? (d.radius + 1.0f) : d.radius;
                     }
 
+                    // Filter out "ghost" non-bed/non-roof branch disks whose own outer wall ring
+                    // would emit zero valid contiguous arcs (>= minSegLenMm) on `hLayer`, so they
+                    // never punch phantom notches into neighboring disks during boolean-union clipping.
+                    std::vector<bool> diskActiveForUnion(numUniqueDisks, true);
+                    for (std::size_t j = 0; j < numUniqueDisks; ++j) {
+                        if (diskIsRoofIntf[j] && !treeCanopyCells.empty()) {
+                            diskActiveForUnion[j] = false;
+                            continue;
+                        }
+                        if (!diskIsBedIntf[j] && !diskIsRoofIntf[j] &&
+                            uniqueDisks[j].radius - 0.5f * lineWidthMm < 0.40f * lineWidthMm) {
+                            diskActiveForUnion[j] = false;
+                        }
+                    }
+
+                    auto isPointInsideOtherUnionDisk = [&](std::size_t diskIdx,
+                                                           float ringRadius,
+                                                           float cOffset,
+                                                           float sagitta,
+                                                           float uChk,
+                                                           float vChk) -> bool {
+                        const auto& d = uniqueDisks[diskIdx];
+                        for (std::size_t j = 0; j < numUniqueDisks; ++j) {
+                            if (j == diskIdx || !diskActiveForUnion[j]) {
+                                continue;
+                            }
+                            if (diskIsRoofIntf[j] && !treeCanopyCells.empty()) {
+                                continue;
+                            }
+                            const float rJ = diskOuterR[j] - cOffset;
+                            const float distIJ = std::hypot(
+                                d.u - uniqueDisks[j].u,
+                                d.v - uniqueDisks[j].v);
+                            if (diskIsBedIntf[diskIdx] == diskIsBedIntf[j] &&
+                                distIJ + rJ <= ringRadius + 0.02f * lineWidthMm) {
+                                continue;
+                            }
+                            const float sinFactor = std::clamp(
+                                distIJ / std::max({ringRadius, rJ, 0.1f}),
+                                0.01f,
+                                1.0f);
+                            const float seamMargin = std::max(
+                                0.08f * lineWidthMm * sinFactor,
+                                sagitta + 0.02f * lineWidthMm);
+                            const float minAllowedR =
+                                (diskIsBedIntf[diskIdx] == diskIsBedIntf[j])
+                                    ? (rJ + seamMargin)
+                                    : (diskOuterR[j] + 0.50f * lineWidthMm);
+                            if (minAllowedR <= 0.0f) {
+                                continue;
+                            }
+                            const float duJ = uChk - uniqueDisks[j].u;
+                            const float dvJ = vChk - uniqueDisks[j].v;
+                            if (duJ * duJ + dvJ * dvJ < minAllowedR * minAllowedR) {
+                                return true;
+                            }
+                        }
+                        return false;
+                    };
+
+                    for (int prunePass = 0; prunePass < 4; ++prunePass) {
+                        bool changed = false;
+                        for (std::size_t j = 0; j < numUniqueDisks; ++j) {
+                            if (!diskActiveForUnion[j] || diskIsBedIntf[j] || diskIsRoofIntf[j]) {
+                                continue;
+                            }
+                            const auto& dj = uniqueDisks[j];
+                            const float rWall = dj.radius - 0.5f * lineWidthMm;
+                            if (rWall < 0.40f * lineWidthMm) {
+                                diskActiveForUnion[j] = false;
+                                changed = true;
+                                continue;
+                            }
+                            const float cOffset = std::max(0.0f, diskOuterR[j] - rWall);
+                            const int numSegs = std::clamp<int>(
+                                static_cast<int>(std::ceil(2.0f * 3.14159265f * rWall / 0.45f)),
+                                12,
+                                64);
+                            const float dTheta =
+                                2.0f * 3.14159265358979323846f / static_cast<float>(numSegs);
+                            const float sagitta = rWall * (1.0f - std::cos(0.5f * dTheta));
+                            const bool diskVertContactJ =
+                                ((dj.roofH - hLayer) <= (3.5f * targetLayerH + zGapMm)) ||
+                                (!impl_->supportSpec.on_bed_only && (dj.floorH > 1.0e-3f) &&
+                                 ((hLayer - dj.floorH) <= (3.0f * targetLayerH + zGapMm)));
+
+                            float maxArcLen = 0.0f;
+                            float currArcLen = 0.0f;
+                            bool hasPrev = false;
+                            float prevU = 0.0f;
+                            float prevV = 0.0f;
+                            for (int s = 0; s <= numSegs; ++s) {
+                                const float ang = static_cast<float>(s) * dTheta;
+                                const float uPt = dj.u + rWall * std::cos(ang);
+                                const float vPt = dj.v + rWall * std::sin(ang);
+                                if (hasPrev &&
+                                    isPointInsideOtherUnionDisk(
+                                        j, rWall, cOffset, sagitta,
+                                        0.5f * (prevU + uPt), 0.5f * (prevV + vPt))) {
+                                    currArcLen = 0.0f;
+                                    hasPrev = false;
+                                }
+                                if (isPointInsideOtherUnionDisk(j, rWall, cOffset, sagitta, uPt, vPt) ||
+                                    !hasSupportClearanceAtUVH(uPt, vPt, hLayer, 0.0f, diskVertContactJ)) {
+                                    currArcLen = 0.0f;
+                                    hasPrev = false;
+                                    continue;
+                                }
+                                if (hasPrev) {
+                                    currArcLen += std::hypot(uPt - prevU, vPt - prevV);
+                                    maxArcLen = std::max(maxArcLen, currArcLen);
+                                }
+                                prevU = uPt;
+                                prevV = vPt;
+                                hasPrev = true;
+                            }
+                            if (maxArcLen < minSegLenMm) {
+                                diskActiveForUnion[j] = false;
+                                changed = true;
+                            }
+                        }
+                        if (!changed) {
+                            break;
+                        }
+                    }
+
                     // Mark `hasForkDiaphragm = true` on any overlapping pair of `Support Base`
                     // disks so overlapping disks always share the same solid `lineWidthMm`
                     // union level-set offset family `S_union(u, v) = c` without hollow gaps.
                     for (std::size_t i = 0; i < numUniqueDisks; ++i) {
-                        if (diskIsBedIntf[i] || diskIsRoofIntf[i]) {
+                        if (!diskActiveForUnion[i] || diskIsBedIntf[i] || diskIsRoofIntf[i]) {
                             continue;
                         }
                         for (std::size_t j = i + 1; j < numUniqueDisks; ++j) {
-                            if (diskIsBedIntf[j] || diskIsRoofIntf[j]) {
+                            if (!diskActiveForUnion[j] || diskIsBedIntf[j] || diskIsRoofIntf[j]) {
                                 continue;
                             }
                             const float distIJ = std::hypot(
@@ -14787,42 +14874,8 @@ ObjectToolpathsResult SlicerBackend::generateObjectShellToolpaths(
                             2.0f * 3.14159265358979323846f / static_cast<float>(numSegs);
                         const float sagitta = ringRadius * (1.0f - std::cos(0.5f * dTheta));
                         auto isPointInsideOtherDisk = [&](float uChk, float vChk) -> bool {
-                            for (std::size_t j = 0; j < numUniqueDisks; ++j) {
-                                if (j == diskIdx) {
-                                    continue;
-                                }
-                                if (diskIsRoofIntf[j] && !treeCanopyCells.empty()) {
-                                    continue;
-                                }
-                                const float rJ = diskOuterR[j] - cOffset;
-                                const float distIJ = std::hypot(
-                                    d.u - uniqueDisks[j].u,
-                                    d.v - uniqueDisks[j].v);
-                                if (diskIsBedIntf[diskIdx] == diskIsBedIntf[j] &&
-                                    distIJ + rJ <= ringRadius + 0.02f * lineWidthMm) {
-                                    continue;
-                                }
-                                const float sinFactor = std::clamp(
-                                    distIJ / std::max({ringRadius, rJ, 0.1f}),
-                                    0.01f,
-                                    1.0f);
-                                const float seamMargin = std::max(
-                                    0.08f * lineWidthMm * sinFactor,
-                                    sagitta + 0.02f * lineWidthMm);
-                                const float minAllowedR =
-                                    (diskIsBedIntf[diskIdx] == diskIsBedIntf[j])
-                                        ? (rJ + seamMargin)
-                                        : (diskOuterR[j] + 0.50f * lineWidthMm);
-                                if (minAllowedR <= 0.0f) {
-                                    continue;
-                                }
-                                const float duJ = uChk - uniqueDisks[j].u;
-                                const float dvJ = vChk - uniqueDisks[j].v;
-                                if (duJ * duJ + dvJ * dvJ < minAllowedR * minAllowedR) {
-                                    return true;
-                                }
-                            }
-                            return false;
+                            return isPointInsideOtherUnionDisk(
+                                diskIdx, ringRadius, cOffset, sagitta, uChk, vChk);
                         };
                         std::vector<ToolpathPoint> currentArc;
                         currentArc.reserve(static_cast<std::size_t>(numSegs) + 1);
@@ -14898,6 +14951,9 @@ ObjectToolpathsResult SlicerBackend::generateObjectShellToolpaths(
                         const auto& d = uniqueDisks[diskIdx];
                         const bool isBedIntf = diskIsBedIntf[diskIdx];
                         const bool isRoofIntf = diskIsRoofIntf[diskIdx];
+                        if (!diskActiveForUnion[diskIdx] && !isBedIntf && !isRoofIntf) {
+                            continue;
+                        }
                         const bool diskVertContact =
                             ((d.roofH - hLayer) <= (3.5f * targetLayerH + zGapMm)) ||
                             (!impl_->supportSpec.on_bed_only && (d.floorH > 1.0e-3f) &&
@@ -15392,23 +15448,39 @@ ObjectToolpathsResult SlicerBackend::generateObjectShellToolpaths(
     }
 
     if (!res.layers.empty()) {
-        const openvdb::FloatGrid& fineSdfGridRef = *sdfIt->second;
-        tbb::parallel_for(
-            tbb::blocked_range<std::size_t>(0, res.layers.size(), 1),
-            [&](const tbb::blocked_range<std::size_t>& r) {
-                CompositeObjectSdfSampler sdfEval(
-                    fineSdfGridRef,
-                    coarseSdfPtr,
-                    rec.fineShellInnerDepthMm);
-                for (std::size_t lIdx = r.begin(); lIdx != r.end(); ++lIdx) {
-                    auto& layerTp = res.layers[lIdx];
-                    for (auto& path : layerTp.paths) {
-                        for (auto& pt : path.points) {
-                            pt.sdf_mm = sdfEval.sample(openvdb::Vec3d(pt.x, pt.y, pt.z));
+        if (exactSdfPtr != nullptr) {
+            const ExactMeshSdf& exact = *exactSdfPtr;
+            tbb::parallel_for(
+                tbb::blocked_range<std::size_t>(0, res.layers.size(), 1),
+                [&](const tbb::blocked_range<std::size_t>& r) {
+                    for (std::size_t lIdx = r.begin(); lIdx != r.end(); ++lIdx) {
+                        auto& layerTp = res.layers[lIdx];
+                        for (auto& path : layerTp.paths) {
+                            for (auto& pt : path.points) {
+                                pt.sdf_mm = exact.signedDistance(pt.x, pt.y, pt.z);
+                            }
                         }
                     }
-                }
-            });
+                });
+        } else {
+            const openvdb::FloatGrid& fineSdfGridRef = *sdfIt->second;
+            tbb::parallel_for(
+                tbb::blocked_range<std::size_t>(0, res.layers.size(), 1),
+                [&](const tbb::blocked_range<std::size_t>& r) {
+                    CompositeObjectSdfSampler sdfEval(
+                        fineSdfGridRef,
+                        coarseSdfPtr,
+                        rec.fineShellInnerDepthMm);
+                    for (std::size_t lIdx = r.begin(); lIdx != r.end(); ++lIdx) {
+                        auto& layerTp = res.layers[lIdx];
+                        for (auto& path : layerTp.paths) {
+                            for (auto& pt : path.points) {
+                                pt.sdf_mm = sdfEval.sample(openvdb::Vec3d(pt.x, pt.y, pt.z));
+                            }
+                        }
+                    }
+                });
+        }
     }
 
     setFieldProgress(false, 1.0f, "Shell toolpaths ready.");

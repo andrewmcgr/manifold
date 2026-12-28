@@ -15,6 +15,8 @@
 
 namespace manifold {
 
+class ExactMeshSdf;
+
 /// Extensible spatial/surface orientation hint for guiding non-planar layer normals
 /// and 5/6-axis tool orientations.
 enum class HintKind : std::uint8_t {
@@ -130,7 +132,8 @@ struct ActiveVolumeDomain {
         const openvdb::FloatGrid& sdfGrid,
         float objectMinZ,
         float objectMaxZ,
-        float objectMaxSpan);
+        float objectMaxSpan,
+        const ExactMeshSdf* exactSdf = nullptr);
 
     /// Builds O(N) counting-sort hyperplane wavefront schedules for all non-seed interior voxels.
     void buildWavefrontSchedules();
@@ -154,6 +157,7 @@ struct EikonalSolverContext {
     bool heightOnlyOrderField = false;
     ConformalSkinSpec conformalSkin{};
     std::vector<SpatialOrientationHint> conformalSkinHints;
+    const ExactMeshSdf* exactSdf = nullptr;
 };
 
 /// Pluggable strategy for computing and clamping the local 5/6-axis tool orientation

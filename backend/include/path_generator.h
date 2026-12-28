@@ -9,6 +9,8 @@
 
 namespace manifold {
 
+class ExactMeshSdf;
+
 /// Generates non-planar outer walls, inner walls, solid infill (`Monotonic` or `Concentric`),
 /// shell gap fill within the object's outer shell ($-T_{\text{shell}} \le \phi_{\text{sdf}}(\mathbf{x}) \le 0$),
 /// and non-planar sparse infill (`Monotonic`, `Cubic`, `Gyroid`, `SchwarzD`, `SchwarzP`,
@@ -45,6 +47,7 @@ ObjectToolpathsResult generateShellToolpathsForLayers(
     const openvdb::FloatGrid* filamentSlotGrid = nullptr,
     const openvdb::FloatGrid* coarseFilamentSlotGrid = nullptr,
     bool bedTiltsWithRotaryAxes = false,
-    const openvdb::Vec3SGrid* skinToolAxisGrid = nullptr);
+    const openvdb::Vec3SGrid* skinToolAxisGrid = nullptr,
+    const ExactMeshSdf* exactSdf = nullptr);
 
 } // namespace manifold

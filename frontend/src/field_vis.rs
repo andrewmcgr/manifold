@@ -14653,6 +14653,221 @@ mod tests {
         assert!(d_plate1.want_plan);
         assert!(!d_plate1.clear_stale_mixed_toolpaths);
     }
+
+    #[test]
+    fn test_hybrid_exact_sdf_sharp_corners_and_subvoxel_thin_wall() {
+        let _guard = TEST_BACKEND_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let make_box = |hx: f32, hy: f32, h: f32| -> (Vec<f32>, Vec<u32>) {
+            let pos = vec![
+                -hx, -hy, 0.0, hx, -hy, 0.0, hx, hy, 0.0, -hx, hy, 0.0, -hx, -hy, h, hx, -hy, h,
+                hx, hy, h, -hx, hy, h,
+            ];
+            let idx = vec![
+                0, 2, 1, 0, 3, 2, // bottom
+                4, 5, 6, 4, 6, 7, // top
+                0, 1, 5, 0, 5, 4, // -Y
+                1, 2, 6, 1, 6, 5, // +X
+                2, 3, 7, 2, 7, 6, // +Y
+                3, 0, 4, 3, 4, 7, // -X
+            ];
+            (pos, idx)
+        };
+
+        // 1. Sharp 90° cube (20x20x20 mm) on coarse 0.50 mm voxel grid
+        let (cube_pos, cube_idx) = make_box(10.0, 10.0, 20.0);
+        let cube = ffi::register_triangle_mesh("HybridExactCube", &cube_pos, &cube_idx);
+        assert!(cube.object_id > 0);
+
+        let mut cfg = SlicerConfig::default();
+        cfg.eikonal.order_field_mode = crate::config::OrderFieldMode::HeightOnlyPlanar;
+        cfg.eikonal.voxel_size_mm = 0.50;
+        cfg.eikonal.enable_multi_resolution_grid = false;
+        cfg.slicing.layer_height.target_mm = 2.0;
+        cfg.slicing.layer_height.min_mm = 1.0;
+        cfg.slicing.layer_height.max_mm = 3.0;
+        cfg.slicing.layer_height.first_layer_mm = 1.0;
+        cfg.slicing.layer_height.top_layer_mm = 1.0;
+        cfg.slicing.enable_support_generation = false;
+        cfg.slicing.enable_auto_conformal_skin = false;
+        crate::ui::sync_config_to_backend(&cfg);
+        assert!(ffi::recompute_object_fields(cube.object_id, 0.50, 4.0));
+
+        let cube_sdfs = ffi::sample_object_sdf(
+            cube.object_id,
+            &[10.2, 10.2, 10.0, -9.95, 9.95, 10.0],
+        );
+        let expected_ext = 0.08_f32.sqrt();
+        assert!(
+            (cube_sdfs[0] - expected_ext).abs() < 1.0e-4,
+            "Expected exact exterior corner SDF {expected_ext:.6}, got {:.6}",
+            cube_sdfs[0]
+        );
+        assert!(
+            (cube_sdfs[1] + 0.05).abs() < 1.0e-4,
+            "Expected exact interior near-edge SDF -0.050000, got {:.6}",
+            cube_sdfs[1]
+        );
+
+        let cube_layers = ffi::select_slicing_isosurfaces(cube.object_id, 0.0);
+        assert!(cube_layers.valid && !cube_layers.layers.is_empty());
+        let mid_layer = cube_layers
+            .layers
+            .iter()
+            .min_by(|a, b| (a.isovalue - 10.0).abs().total_cmp(&(b.isovalue - 10.0).abs()))
+            .unwrap();
+        let corners = [(-10.0_f32, -10.0_f32), (10.0, -10.0), (10.0, 10.0), (-10.0, 10.0)];
+        for &(cx, cy) in &corners {
+            let mut min_d = f32::MAX;
+            for ch in mid_layer.contour_segments.chunks_exact(3) {
+                min_d = min_d.min((ch[0] - cx).hypot(ch[1] - cy));
+            }
+            assert!(
+                min_d <= 0.01,
+                "Expected contour vertex within 0.01 mm of exact corner ({cx}, {cy}), got {min_d:.5} mm"
+            );
+        }
+
+        let cube_tp = ffi::generate_object_shell_toolpaths(cube.object_id, 0.0);
+        assert!(cube_tp.valid && cube_tp.outer_wall_count > 0);
+        for l in &cube_tp.layers {
+            for p in &l.paths {
+                for pt in &p.points {
+                    assert!(
+                        pt.x.abs() <= 10.005 && pt.y.abs() <= 10.005,
+                        "Toolpath point ({:.4}, {:.4}, {:.4}) escaped sharp cube boundary",
+                        pt.x,
+                        pt.y,
+                        pt.z
+                    );
+                }
+            }
+        }
+        let _ = ffi::remove_cad_object(cube.object_id);
+
+        // 2. Sub-voxel thin fin (0.45 mm thick x 16 mm wide x 10 mm tall) on coarse 0.75 mm voxel grid
+        let (fin_pos, fin_idx) = make_box(0.225, 8.0, 10.0);
+        let fin = ffi::register_triangle_mesh("HybridExactThinFin", &fin_pos, &fin_idx);
+        assert!(fin.object_id > 0);
+        cfg.eikonal.voxel_size_mm = 0.75;
+        cfg.slicing.layer_height.target_mm = 2.0;
+        cfg.slicing.layer_height.min_mm = 1.0;
+        cfg.slicing.layer_height.max_mm = 3.0;
+        cfg.slicing.layer_height.first_layer_mm = 1.0;
+        cfg.slicing.layer_height.top_layer_mm = 1.0;
+        crate::ui::sync_config_to_backend(&cfg);
+        assert!(ffi::recompute_object_fields(fin.object_id, 0.75, 4.0));
+
+        let fin_sdf = ffi::sample_object_sdf(fin.object_id, &[0.0, 0.0, 5.0]);
+        assert!(
+            (fin_sdf[0] + 0.225).abs() < 1.0e-4,
+            "Expected exact thin-fin center SDF -0.225000, got {:.6}",
+            fin_sdf[0]
+        );
+        let fin_layers = ffi::select_slicing_isosurfaces(fin.object_id, 0.0);
+        assert!(fin_layers.valid && !fin_layers.layers.is_empty());
+        for layer in &fin_layers.layers {
+            assert!(!layer.indices.is_empty(), "Thin-fin layer {} is empty", layer.layer_index);
+            let mut min_y = f32::MAX;
+            let mut max_y = f32::MIN;
+            for v in &layer.vertices {
+                min_y = min_y.min(v.y);
+                max_y = max_y.max(v.y);
+            }
+            assert!(
+                min_y <= -7.8 && max_y >= 7.8,
+                "Thin-fin layer {} did not span [-7.8, 7.8], got [{min_y:.3}, {max_y:.3}]",
+                layer.layer_index
+            );
+        }
+        let fin_tp = ffi::generate_object_shell_toolpaths(fin.object_id, 0.0);
+        assert!(
+            fin_tp.valid && fin_tp.total_path_count > 0,
+            "Expected non-empty extrusion paths along sub-voxel thin fin"
+        );
+        let _ = ffi::remove_cad_object(fin.object_id);
+
+        // 3. Sub-voxel exact multi-color/slot optics on a 1.0 mm coarse grid split at x = 0.0
+        let split_pos: Vec<f32> = vec![
+            -8.0, -4.0, 0.0, // 0
+             0.0, -4.0, 0.0, // 1
+             8.0, -4.0, 0.0, // 2
+            -8.0,  4.0, 0.0, // 3
+             0.0,  4.0, 0.0, // 4
+             8.0,  4.0, 0.0, // 5
+            -8.0, -4.0, 8.0, // 6
+             0.0, -4.0, 8.0, // 7
+             8.0, -4.0, 8.0, // 8
+            -8.0,  4.0, 8.0, // 9
+             0.0,  4.0, 8.0, // 10
+             8.0,  4.0, 8.0, // 11
+        ];
+        let split_idx: Vec<u32> = vec![
+            // bottom (-Z)
+            0, 3, 4, 0, 4, 1, 1, 4, 5, 1, 5, 2,
+            // top (+Z)
+            6, 7, 10, 6, 10, 9, 7, 8, 11, 7, 11, 10,
+            // front (-Y)
+            0, 1, 7, 0, 7, 6, 1, 2, 8, 1, 8, 7,
+            // back (+Y)
+            3, 9, 10, 3, 10, 4, 4, 10, 11, 4, 11, 5,
+            // left (-X)
+            0, 6, 9, 0, 9, 3,
+            // right (+X)
+            2, 5, 11, 2, 11, 8,
+        ];
+        // Left half triangles (-X): slot 0 / red; right half (+X): slot 1 / blue
+        let split_slots: Vec<u8> = vec![
+            0, 0, 1, 1, // bottom
+            0, 0, 1, 1, // top
+            0, 0, 1, 1, // front
+            0, 0, 1, 1, // back
+            0, 0, // left
+            1, 1, // right
+        ];
+        let red_rgba: u32 = 0xFF00_00FF;
+        let blue_rgba: u32 = 0x0000_FFFF;
+        let split_colors: Vec<u32> = split_slots
+            .iter()
+            .map(|&s| if s == 0 { red_rgba } else { blue_rgba })
+            .collect();
+
+        let split_obj = ffi::register_triangle_mesh("HybridExactColorSplit", &split_pos, &split_idx);
+        assert!(split_obj.object_id > 0);
+        ffi::set_object_triangle_filament_slots(split_obj.object_id, &split_slots);
+        ffi::set_object_triangle_colors_rgba(split_obj.object_id, &split_colors);
+        cfg.eikonal.voxel_size_mm = 1.0;
+        crate::ui::sync_config_to_backend(&cfg);
+        assert!(ffi::recompute_object_fields(split_obj.object_id, 1.0, 4.0));
+
+        let optics = ffi::sample_object_surface_optics(
+            split_obj.object_id,
+            &[-0.02, 0.0, 4.0, 0.02, 0.0, 4.0],
+        );
+        assert_eq!(optics.len(), 2);
+        assert_eq!(optics[0].filament_slot, 0);
+        assert_eq!(optics[0].rgba_packed, red_rgba);
+        assert_eq!(optics[1].filament_slot, 1);
+        assert_eq!(optics[1].rgba_packed, blue_rgba);
+        assert!(
+            optics[0].sdf_mm < -3.9 && optics[1].sdf_mm < -3.9,
+            "Expected interior exact SDF at z=4.0 (-4.0 mm), got {}, {}",
+            optics[0].sdf_mm,
+            optics[1].sdf_mm
+        );
+        let n0_len = (optics[0].surf_nx * optics[0].surf_nx
+            + optics[0].surf_ny * optics[0].surf_ny
+            + optics[0].surf_nz * optics[0].surf_nz)
+            .sqrt();
+        let n1_len = (optics[1].surf_nx * optics[1].surf_nx
+            + optics[1].surf_ny * optics[1].surf_ny
+            + optics[1].surf_nz * optics[1].surf_nz)
+            .sqrt();
+        assert!((n0_len - 1.0).abs() < 1.0e-3 && (n1_len - 1.0).abs() < 1.0e-3);
+
+        let _ = ffi::remove_cad_object(split_obj.object_id);
+        crate::ui::sync_config_to_backend(&SlicerConfig::default());
+    }
 }
+
 
 

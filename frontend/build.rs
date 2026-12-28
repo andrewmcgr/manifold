@@ -254,6 +254,7 @@ set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 set(BRIDGE_CC "{bridge_cc}")
 add_library(slicer_backend_cxx STATIC
     "${{BRIDGE_CC}}"
+    "{exact_sdf_cpp}"
     "{slicer_cpp}"
     "{eikonal_cpp}"
     "{pathgen_cpp}"
@@ -274,6 +275,7 @@ set_target_properties(slicer_backend_cxx PROPERTIES
 )
 "#,
         bridge_cc = cmake_path(&bridge_cc_dst),
+        exact_sdf_cpp = cmake_path(&backend_dir.join("src/exact_mesh_sdf.cpp")),
         slicer_cpp = cmake_path(&backend_dir.join("src/slicer_backend.cpp")),
         eikonal_cpp = cmake_path(&backend_dir.join("src/eikonal_solver.cpp")),
         pathgen_cpp = cmake_path(&backend_dir.join("src/path_generator.cpp")),
@@ -407,6 +409,7 @@ fn main() {
     // Generate the CXX C++ bridge header/source and configure fallback compiler flags.
     let mut build = cxx_build::bridge("src/bridge.rs");
     build
+        .file(backend_dir.join("src/exact_mesh_sdf.cpp"))
         .file(backend_dir.join("src/slicer_backend.cpp"))
         .file(backend_dir.join("src/eikonal_solver.cpp"))
         .file(backend_dir.join("src/path_generator.cpp"))
@@ -595,9 +598,11 @@ fn main() {
 
     println!("cargo:rerun-if-changed=src/bridge.rs");
     for rel in [
+        "include/exact_mesh_sdf.h",
         "include/slicer_backend.h",
         "include/eikonal_solver.h",
         "include/path_generator.h",
+        "src/exact_mesh_sdf.cpp",
         "src/slicer_backend.cpp",
         "src/eikonal_solver.cpp",
         "src/path_generator.cpp",

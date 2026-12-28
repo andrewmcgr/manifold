@@ -58,6 +58,7 @@ set(OCCT_LIBS
 )
 
 add_library(slicer_backend STATIC
+    src/exact_mesh_sdf.cpp
     src/slicer_backend.cpp
     src/eikonal_solver.cpp
     src/path_generator.cpp

@@ -1,6 +1,7 @@
 #include "slicer_backend.h"
 #include "manifold-frontend/src/bridge.rs.h"
 #include "eikonal_solver.h"
+#include "exact_mesh_sdf.h"
 
 #include <algorithm>
 #include <atomic>
@@ -637,7 +638,8 @@ void ActiveVolumeDomain::initializeFromSdfGrid(
     const openvdb::FloatGrid& sdfGrid,
     float objectMinZ,
     float objectMaxZ,
-    float objectMaxSpan)
+    float objectMaxSpan,
+    const ExactMeshSdf* exactSdf)
 {
     voxelSize = sdfGrid.transform().voxelSize()[0];
     minZBed = objectMinZ;
@@ -731,6 +733,17 @@ void ActiveVolumeDomain::initializeFromSdfGrid(
                     (localSdfAcc.getValue(c.offsetBy(0, 0, 1)) -
                      localSdfAcc.getValue(c.offsetBy(0, 0, -1))) *
                     invTwoDx;
+                const float gLen = std::sqrt(gx * gx + gy * gy + gz * gz);
+                if (exactSdf != nullptr && !exactSdf->empty() &&
+                    (gLen < 0.5f ||
+                     (std::abs(sdf[i]) <= 0.75f * static_cast<float>(voxelSize) && gLen < 0.85f))) {
+                    const ExactSdfHit hit =
+                        exactSdf->query(posBed[i][0], posBed[i][1], posBed[i][2]);
+                    if (hit.valid) {
+                        sdfGrad[i] = normalize3(hit.outwardNormal, {0.0f, 0.0f, 1.0f});
+                        continue;
+                    }
+                }
                 sdfGrad[i] = normalize3({gx, gy, gz}, {0.0f, 0.0f, 1.0f});
             }
         });
@@ -3235,7 +3248,7 @@ EikonalSolveResult solveConstrainedEikonal(
     notifyProgress(0.20f, "Initializing active volume domain & SDF gradients...");
 
     ActiveVolumeDomain domain;
-    domain.initializeFromSdfGrid(sdfGrid, objectMinZ, objectMaxZ, objectMaxSpan);
+    domain.initializeFromSdfGrid(sdfGrid, objectMinZ, objectMaxZ, objectMaxSpan, baseContext.exactSdf);
 
     const std::size_t n = domain.coords.size();
     const float dx = static_cast<float>(domain.voxelSize);
@@ -3585,7 +3598,7 @@ EikonalSolveResult solveFineShellWithCoarseGuidance(
     notifyProgress(0.55f, "Initializing fine boundary-shell domain from coarse Eikonal solution...");
 
     ActiveVolumeDomain domain;
-    domain.initializeFromSdfGrid(fineShellSdfGrid, objectMinZ, objectMaxZ, objectMaxSpan);
+    domain.initializeFromSdfGrid(fineShellSdfGrid, objectMinZ, objectMaxZ, objectMaxSpan, baseContext.exactSdf);
 
     const std::size_t n = domain.coords.size();
     const float dx = static_cast<float>(domain.voxelSize);
