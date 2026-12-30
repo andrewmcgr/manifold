@@ -643,6 +643,114 @@ impl ToolConfig {
         }
     }
 
+    /// Returns the minimum nozzle-tip height above the bed plane (mm) required so that none
+    /// of the clearance profile stages intersect the bed when tilted by `tilt_angle_rad`
+    /// from the bed normal. Mirrors `computeBedSafeTiltRad` in `eikonal_solver.cpp` by
+    /// skipping the `z = 0` tip orifice flat.
+    pub fn min_bed_clearance_height_mm(&self, tilt_angle_rad: f32) -> f32 {
+        let gamma = tilt_angle_rad.clamp(0.0, std::f32::consts::FRAC_PI_2);
+        if gamma <= 1.0e-5 {
+            return 0.0;
+        }
+        let (sin_g, cos_g) = gamma.sin_cos();
+        let stage_drop = |r: f32, z: f32| -> f32 {
+            if r <= 1.0e-4 || z <= 1.0e-3 {
+                return 0.0;
+            }
+            (r * sin_g - z * cos_g).max(0.0)
+        };
+        match self.clearance_mode {
+            ClearanceProfileMode::ParametricCone => {
+                let z_top = self.cone_height_mm.max(1.0);
+                let r0 = self
+                    .cone_tip_radius_mm
+                    .max(0.5 * self.nozzle_diameter_mm)
+                    .max(0.2);
+                let theta = self.cone_half_angle_deg.clamp(5.0, 80.0).to_radians();
+                let r_top = r0 + z_top * theta.tan();
+                stage_drop(r_top, z_top)
+            }
+            ClearanceProfileMode::RectilinearCone => {
+                let z_top = self.rect_height_mm.max(1.0);
+                let wx0 = self
+                    .rect_tip_half_width_x_mm
+                    .max(0.5 * self.nozzle_diameter_mm)
+                    .max(0.2);
+                let wy0 = self
+                    .rect_tip_half_width_y_mm
+                    .max(0.5 * self.nozzle_diameter_mm)
+                    .max(0.2);
+                let theta_x = self.rect_half_angle_x_deg.clamp(5.0, 80.0).to_radians();
+                let theta_y = self.rect_half_angle_y_deg.clamp(5.0, 80.0).to_radians();
+                let wx_top = wx0 + z_top * theta_x.tan();
+                let wy_top = wy0 + z_top * theta_y.tan();
+                stage_drop(wx_top.max(wy_top), z_top)
+            }
+            ClearanceProfileMode::PiecewiseXZ => self
+                .clearance_profile_xz
+                .iter()
+                .fold(0.0_f32, |acc, pt| {
+                    acc.max(stage_drop(pt.x_radius_mm.max(0.0), pt.z_height_mm.max(0.0)))
+                }),
+        }
+    }
+
+    /// Computes the maximum tilt angle (radians) from the bed normal at height `h_bed_mm`
+    /// above the bed so that none of the clearance profile stages `(r_m, z_m)` intersect
+    /// the bed: `h_bed_mm + z_m * cos(gamma) - r_m * sin(gamma) >= 0`.
+    /// Exact Rust mirror of `computeBedSafeTiltRad` in `backend/src/eikonal_solver.cpp`.
+    pub fn max_bed_safe_tilt_rad(&self, h_bed_mm: f32, user_max_angle_rad: f32) -> f32 {
+        let mut safe_max = user_max_angle_rad.clamp(0.0, 85.0_f32.to_radians());
+        if safe_max <= 1.0e-5 {
+            return safe_max;
+        }
+        let h = h_bed_mm.max(0.0);
+        let mut clamp_stage = |r: f32, z: f32| {
+            if r <= 1.0e-4 || z <= 1.0e-3 {
+                return;
+            }
+            let hypot_rz = r.hypot(z);
+            let phi = z.atan2(r);
+            let ratio = (h / hypot_rz.max(1.0e-5)).clamp(0.0, 1.0);
+            let limit_rad = phi + ratio.asin();
+            safe_max = safe_max.min(limit_rad);
+        };
+        match self.clearance_mode {
+            ClearanceProfileMode::ParametricCone => {
+                let z_top = self.cone_height_mm.max(1.0);
+                let r0 = self
+                    .cone_tip_radius_mm
+                    .max(0.5 * self.nozzle_diameter_mm)
+                    .max(0.2);
+                let theta = self.cone_half_angle_deg.clamp(5.0, 80.0).to_radians();
+                let r_top = r0 + z_top * theta.tan();
+                clamp_stage(r_top, z_top);
+            }
+            ClearanceProfileMode::RectilinearCone => {
+                let z_top = self.rect_height_mm.max(1.0);
+                let wx0 = self
+                    .rect_tip_half_width_x_mm
+                    .max(0.5 * self.nozzle_diameter_mm)
+                    .max(0.2);
+                let wy0 = self
+                    .rect_tip_half_width_y_mm
+                    .max(0.5 * self.nozzle_diameter_mm)
+                    .max(0.2);
+                let theta_x = self.rect_half_angle_x_deg.clamp(5.0, 80.0).to_radians();
+                let theta_y = self.rect_half_angle_y_deg.clamp(5.0, 80.0).to_radians();
+                let wx_top = wx0 + z_top * theta_x.tan();
+                let wy_top = wy0 + z_top * theta_y.tan();
+                clamp_stage(wx_top.max(wy_top), z_top);
+            }
+            ClearanceProfileMode::PiecewiseXZ => {
+                for pt in &self.clearance_profile_xz {
+                    clamp_stage(pt.x_radius_mm.max(0.0), pt.z_height_mm.max(0.0));
+                }
+            }
+        }
+        safe_max.max(0.0)
+    }
+
     /// Converts this `ToolConfig` into the C++/Rust FFI `ToolSpec` struct.
     pub fn to_ffi_tool_spec(&self) -> crate::bridge::ffi::ToolSpec {
         crate::bridge::ffi::ToolSpec {
@@ -5692,6 +5800,43 @@ mod tests {
         assert_eq!(ffi_spec.clearance_mode, 2);
         assert!((ffi_spec.rect_half_angle_x_deg - 30.0).abs() < 1.0e-4);
         assert!((ffi_spec.rect_half_angle_y_deg - 60.0).abs() < 1.0e-4);
+    }
+
+    #[test]
+    fn test_tool_min_bed_clearance_height_and_max_safe_tilt_inverse() {
+        // Default PiecewiseXZ tool: [(tip, 0), (2.5, 2), (9, 6), (22, 18), (28, 45)]
+        let mut tool = ToolConfig::default();
+        assert_eq!(tool.clearance_mode, ClearanceProfileMode::PiecewiseXZ);
+        assert_eq!(tool.min_bed_clearance_height_mm(0.0), 0.0);
+        // At 30 deg, z=0 tip flat is skipped and all z>0 stages satisfy r*sin(30) - z*cos(30) <= 0.
+        assert_eq!(tool.min_bed_clearance_height_mm(30.0_f32.to_radians()), 0.0);
+        let h45 = tool.min_bed_clearance_height_mm(45.0_f32.to_radians());
+        let expected_h45 = 22.0 * 45.0_f32.to_radians().sin() - 18.0 * 45.0_f32.to_radians().cos();
+        assert!((h45 - expected_h45).abs() < 1.0e-3, "h45={h45}, expected={expected_h45}");
+        let h60 = tool.min_bed_clearance_height_mm(60.0_f32.to_radians());
+        let expected_h60 = 22.0 * 60.0_f32.to_radians().sin() - 18.0 * 60.0_f32.to_radians().cos();
+        assert!((h60 - expected_h60).abs() < 1.0e-3, "h60={h60}, expected={expected_h60}");
+
+        // Exact inverse property across all 3 ClearanceProfileMode variants
+        for mode in [
+            ClearanceProfileMode::PiecewiseXZ,
+            ClearanceProfileMode::ParametricCone,
+            ClearanceProfileMode::RectilinearCone,
+        ] {
+            tool.clearance_mode = mode;
+            for deg in [15.0_f32, 30.0, 45.0, 60.0, 75.0] {
+                let gamma = deg.to_radians();
+                let h = tool.min_bed_clearance_height_mm(gamma);
+                if h > 1.0e-4 {
+                    let recovered = tool.max_bed_safe_tilt_rad(h, 85.0_f32.to_radians());
+                    assert!(
+                        (recovered - gamma).abs() < 1.0e-4,
+                        "mode={mode:?}, deg={deg}: h={h}, recovered={} deg",
+                        recovered.to_degrees()
+                    );
+                }
+            }
+        }
     }
 
     #[test]

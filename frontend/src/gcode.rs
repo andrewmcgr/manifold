@@ -1041,6 +1041,275 @@ impl BedUpBasis {
     }
 }
 
+/// Safety margin (mm) added above `ToolConfig::min_bed_clearance_height_mm` when lifting a
+/// tilted toolhead for non-extruding travels or rotary transitions. Only applied when a tool
+/// stage actually requires positive bed clearance (`req_h > 1e-4`), leaving vertical 3-axis
+/// and mild-tilt travels unchanged.
+const BED_TRAVEL_CLEARANCE_MARGIN_MM: f32 = 0.50;
+
+#[inline]
+fn lookup_tool_config<'a>(
+    config: &'a SlicerConfig,
+    tool_id: u32,
+) -> Option<&'a crate::config::ToolConfig> {
+    config
+        .tools
+        .iter()
+        .find(|t| t.id == tool_id)
+        .or_else(|| config.active_tool())
+}
+
+/// Samples a non-extruding travel transition from `(p0_bed, a0_bed)` to `(p1_bed, a1_bed)`
+/// (in either pre-IK estimated rotary space or exact post-IK `(rot1, rot2)` joint space)
+/// and checks every sample against `tool.min_bed_clearance_height_mm(gamma_t)`.
+///
+/// Returns `(safe_h_basis, direct_violates)`:
+/// - `safe_h_basis`: minimum height along `bed_basis.up_bed` required for the entire swept
+///   orientation range (`f32::NEG_INFINITY` when no sample requires positive bed clearance).
+/// - `direct_violates`: `true` if any sampled point along the linear move dips below
+///   `req_h_t + BED_TRAVEL_CLEARANCE_MARGIN_MM` when `req_h_t > 1e-4`.
+#[allow(clippy::too_many_arguments)]
+fn eval_swept_travel_bed_clearance(
+    p0_bed: Vec3,
+    p1_bed: Vec3,
+    a0_bed: Vec3,
+    a1_bed: Vec3,
+    rot_endpoints_deg: Option<((f32, f32), (f32, f32))>,
+    bed_basis: BedUpBasis,
+    h_bed_zero: f32,
+    tool: Option<&crate::config::ToolConfig>,
+    mcfg: &MachineKinematicsConfig,
+    max_tool_tilt_deg: f32,
+) -> (f32, bool) {
+    let Some(tool) = tool else {
+        return (f32::NEG_INFINITY, false);
+    };
+    let a0 = a0_bed.try_normalize().unwrap_or(bed_basis.up_bed);
+    let a1 = a1_bed.try_normalize().unwrap_or(bed_basis.up_bed);
+    let is_five_axis = mcfg.kinematics_mode != FiveAxisKinematicsMode::ThreeAxis;
+    let est_rot = if is_five_axis {
+        match rot_endpoints_deg {
+            Some(pair) => Some(pair),
+            None => {
+                let (r1_0, r2_0, _) = mcfg.nozzle_axis_to_bc_deg(a0, 0.0, 0.0, max_tool_tilt_deg);
+                let (r1_1, r2_1, _) =
+                    mcfg.nozzle_axis_to_bc_deg(a1, r1_0, r2_0, max_tool_tilt_deg);
+                Some(((r1_0, r2_0), (r1_1, r2_1)))
+            }
+        }
+    } else {
+        None
+    };
+
+    const STEPS: usize = 16;
+    let mut max_req_h = 0.0_f32;
+    let mut direct_violates = false;
+    for k in 0..=STEPS {
+        let t = k as f32 / STEPS as f32;
+        let h_above_bed_t = bed_basis.project_uvh(p0_bed.lerp(p1_bed, t)).2 - h_bed_zero;
+        let a_cart = a0.lerp(a1, t).try_normalize().unwrap_or(bed_basis.up_bed);
+        let gamma_cart = a_cart.dot(bed_basis.up_bed).clamp(-1.0, 1.0).acos();
+        let gamma_t = if let Some(((r1_0, r2_0), (r1_1, r2_1))) = est_rot {
+            let a_rot =
+                mcfg.bc_deg_to_nozzle_axis(r1_0 + t * (r1_1 - r1_0), r2_0 + t * (r2_1 - r2_0));
+            let gamma_rot = a_rot.dot(bed_basis.up_bed).clamp(-1.0, 1.0).acos();
+            if rot_endpoints_deg.is_some() {
+                gamma_rot
+            } else {
+                gamma_rot.max(gamma_cart)
+            }
+        } else {
+            gamma_cart
+        };
+        let req_h_t = tool.min_bed_clearance_height_mm(gamma_t);
+        if req_h_t > max_req_h {
+            max_req_h = req_h_t;
+        }
+        if req_h_t > 1.0e-4 && h_above_bed_t < req_h_t + BED_TRAVEL_CLEARANCE_MARGIN_MM {
+            direct_violates = true;
+        }
+    }
+
+    let safe_h_basis = if max_req_h > 1.0e-4 {
+        h_bed_zero + max_req_h + BED_TRAVEL_CLEARANCE_MARGIN_MM
+    } else {
+        f32::NEG_INFINITY
+    };
+    (safe_h_basis, direct_violates)
+}
+
+/// Post-IK bed-collision pass over `Travel` segments using exact assigned rotary endpoints
+/// `(b0_deg, c0_deg) -> (b1_deg, c1_deg)`. When a rotary sweep dips below the toolhead's
+/// bed-safe clearance envelope, raises the existing `(ZHop lift, Travel, ZHop drop)` bracket
+/// if present or splits the direct travel into a constant-orientation lift, elevated rotating
+/// travel, and constant-orientation drop.
+#[allow(clippy::too_many_arguments)]
+fn enforce_travel_bed_clearance_post_ik(
+    segments: Vec<PlannedSegment>,
+    bed_basis: BedUpBasis,
+    h_bed_zero: f32,
+    config: &SlicerConfig,
+    gcfg: &GcodeProcessConfig,
+    mcfg: &MachineKinematicsConfig,
+    max_tilt_for_tool: impl Fn(u32, bool) -> f32,
+    map_local_pos: impl Fn(Vec3) -> Vec3,
+) -> Vec<PlannedSegment> {
+    let mut out: Vec<PlannedSegment> = Vec::with_capacity(segments.len());
+    let hop_margin = gcfg.z_hop_mm.max(0.30);
+    let mut i = 0usize;
+    while i < segments.len() {
+        let seg = &segments[i];
+        if seg.kind != PlannedMoveKind::Travel {
+            out.push(seg.clone());
+            i += 1;
+            continue;
+        }
+
+        let tool = lookup_tool_config(config, seg.tool_id);
+        let max_tilt = max_tilt_for_tool(seg.tool_id, seg.kind.is_support());
+        let (bed_safe_h, direct_violates) = eval_swept_travel_bed_clearance(
+            seg.p0_bed,
+            seg.p1_bed,
+            seg.nozzle_bed_0,
+            seg.nozzle_bed_1,
+            Some(((seg.b0_deg, seg.c0_deg), (seg.b1_deg, seg.c1_deg))),
+            bed_basis,
+            h_bed_zero,
+            tool,
+            mcfg,
+            max_tilt,
+        );
+        if !direct_violates {
+            out.push(seg.clone());
+            i += 1;
+            continue;
+        }
+
+        let (u0, v0, h0) = bed_basis.project_uvh(seg.p0_bed);
+        let (u1, v1, h1) = bed_basis.project_uvh(seg.p1_bed);
+        let rot_const = |s: &PlannedSegment, b: f32, c: f32| -> bool {
+            (s.b0_deg - b).abs() < 1.0e-3
+                && (s.b1_deg - b).abs() < 1.0e-3
+                && (s.c0_deg - c).abs() < 1.0e-3
+                && (s.c1_deg - c).abs() < 1.0e-3
+        };
+        let has_prev_lift = out.last().is_some_and(|prev| {
+            prev.kind == PlannedMoveKind::ZHop
+                && (prev.p1_bed - seg.p0_bed).length() < 1.0e-3
+                && rot_const(prev, seg.b0_deg, seg.c0_deg)
+        });
+        let has_next_drop = segments.get(i + 1).is_some_and(|next| {
+            next.kind == PlannedMoveKind::ZHop
+                && (next.p0_bed - seg.p1_bed).length() < 1.0e-3
+                && rot_const(next, seg.b1_deg, seg.c1_deg)
+        });
+
+        if has_prev_lift && has_next_drop {
+            let prev_start_h = bed_basis.project_uvh(out.last().unwrap().p0_bed).2;
+            let next_end_h = bed_basis.project_uvh(segments[i + 1].p1_bed).2;
+            let h_target = bed_safe_h
+                .max(prev_start_h + hop_margin)
+                .max(next_end_h + hop_margin)
+                .max(h0)
+                .max(h1);
+            let p_lift = bed_basis.unproject_uvh(u0, v0, h_target);
+            let p_above = bed_basis.unproject_uvh(u1, v1, h_target);
+
+            if let Some(prev_lift) = out.last_mut() {
+                let lift_len = (p_lift - prev_lift.p0_bed).length().max(1.0e-4);
+                prev_lift.p1_bed = p_lift;
+                prev_lift.p1_local = map_local_pos(p_lift);
+                prev_lift.height_mm = lift_len;
+                prev_lift.length_mm = lift_len;
+                prev_lift.duration_s = (lift_len / gcfg.z_hop_speed_mms.max(1.0)).max(1.0e-4);
+            }
+
+            let mut mid = seg.clone();
+            let mid_len = (p_above - p_lift).length().max(1.0e-4);
+            let mid_spd = seg.nominal_speed_mms.min(gcfg.travel_speed_mms).max(1.0);
+            mid.p0_bed = p_lift;
+            mid.p1_bed = p_above;
+            mid.p0_local = map_local_pos(p_lift);
+            mid.p1_local = map_local_pos(p_above);
+            mid.length_mm = mid_len;
+            mid.nominal_speed_mms = mid_spd;
+            mid.cruise_speed_mms = mid_spd;
+            mid.duration_s = (mid_len / mid_spd).max(1.0e-4);
+            out.push(mid);
+
+            let mut drop = segments[i + 1].clone();
+            let drop_len = (drop.p1_bed - p_above).length().max(1.0e-4);
+            drop.p0_bed = p_above;
+            drop.p0_local = map_local_pos(p_above);
+            drop.height_mm = drop_len;
+            drop.length_mm = drop_len;
+            drop.duration_s = (drop_len / gcfg.z_hop_speed_mms.max(1.0)).max(1.0e-4);
+            out.push(drop);
+            i += 2;
+            continue;
+        }
+
+        let h_target = bed_safe_h.max(h0 + hop_margin).max(h1 + hop_margin);
+        let p_lift = bed_basis.unproject_uvh(u0, v0, h_target);
+        let p_above = bed_basis.unproject_uvh(u1, v1, h_target);
+
+        let lift_len = (p_lift - seg.p0_bed).length().max(1.0e-4);
+        let mut lift = seg.clone();
+        lift.p1_bed = p_lift;
+        lift.p1_local = map_local_pos(p_lift);
+        lift.nozzle_local_1 = lift.nozzle_local_0;
+        lift.nozzle_bed_1 = lift.nozzle_bed_0;
+        lift.b1_deg = lift.b0_deg;
+        lift.c1_deg = lift.c0_deg;
+        lift.kind = PlannedMoveKind::ZHop;
+        lift.height_mm = lift_len;
+        lift.length_mm = lift_len;
+        lift.nominal_speed_mms = gcfg.z_hop_speed_mms;
+        lift.entry_speed_mms = 0.0;
+        lift.cruise_speed_mms = gcfg.z_hop_speed_mms;
+        lift.exit_speed_mms = 0.0;
+        lift.duration_s = (lift_len / gcfg.z_hop_speed_mms.max(1.0)).max(1.0e-4);
+        lift.unretract_after_mm = 0.0;
+        out.push(lift);
+
+        let mid_len = (p_above - p_lift).length().max(1.0e-4);
+        let mid_spd = seg.nominal_speed_mms.min(gcfg.travel_speed_mms).max(1.0);
+        let mut mid = seg.clone();
+        mid.p0_bed = p_lift;
+        mid.p1_bed = p_above;
+        mid.p0_local = map_local_pos(p_lift);
+        mid.p1_local = map_local_pos(p_above);
+        mid.length_mm = mid_len;
+        mid.nominal_speed_mms = mid_spd;
+        mid.cruise_speed_mms = mid_spd;
+        mid.duration_s = (mid_len / mid_spd).max(1.0e-4);
+        mid.retract_before_mm = 0.0;
+        mid.unretract_after_mm = 0.0;
+        out.push(mid);
+
+        let drop_len = (seg.p1_bed - p_above).length().max(1.0e-4);
+        let mut drop = seg.clone();
+        drop.p0_bed = p_above;
+        drop.p0_local = map_local_pos(p_above);
+        drop.nozzle_local_0 = drop.nozzle_local_1;
+        drop.nozzle_bed_0 = drop.nozzle_bed_1;
+        drop.b0_deg = drop.b1_deg;
+        drop.c0_deg = drop.c1_deg;
+        drop.kind = PlannedMoveKind::ZHop;
+        drop.height_mm = drop_len;
+        drop.length_mm = drop_len;
+        drop.nominal_speed_mms = gcfg.z_hop_speed_mms;
+        drop.entry_speed_mms = 0.0;
+        drop.cruise_speed_mms = gcfg.z_hop_speed_mms;
+        drop.exit_speed_mms = 0.0;
+        drop.duration_s = (drop_len / gcfg.z_hop_speed_mms.max(1.0)).max(1.0e-4);
+        drop.retract_before_mm = 0.0;
+        out.push(drop);
+        i += 1;
+    }
+    out
+}
+
 /// 2D spatial heightmap of already-printed material in the `BedUpBasis` `(u, v)` plane.
 /// Uses a flat, cache-resident 2D array (`grid: Vec<f32>`) at `1.0 mm` cell resolution
 /// (with `overflow_cells` fallback for out-of-bounds test coordinates) so recording segments
@@ -5566,6 +5835,7 @@ fn plan_and_emit_gcode_core(
     // Viewport scene places (0, 0) at the center of the build plate (`[-width_x/2 .. +width_x/2]`),
     // whereas rectangular printers expect G-code (0, 0) at the front-left corner (`[0 .. width_x]`).
     let bed_origin_offset = config.scene_to_gcode_offset();
+    let (_, _, h_bed_zero) = bed_basis.project_uvh(bed_origin_offset);
     let mut purge_tower = NonPlanarPurgeTowerState::from_plate_toolpaths(
         objects,
         bed_origin_offset,
@@ -6155,7 +6425,43 @@ fn plan_and_emit_gcode_core(
                         .max(h_next)
                         .max(height_map.max_printed_h().unwrap_or(h_prev.max(h_next)))
                         .max(corridor_obs_h.unwrap_or(h_prev.max(h_next)));
-                    let h_clear = (h_peak + hop_margin).max(h_prev + hop_margin).max(h_next + hop_margin);
+                    let h_clear_base = (h_peak + hop_margin)
+                        .max(h_prev + hop_margin)
+                        .max(h_next + hop_margin);
+                    let outgoing_tool = lookup_tool_config(config, curr_planned_tool_id);
+                    let incoming_tool = lookup_tool_config(config, chain_tool_id);
+                    let out_gamma = curr_nozzle_axis_bed
+                        .try_normalize()
+                        .unwrap_or(up_bed)
+                        .dot(up_bed)
+                        .clamp(-1.0, 1.0)
+                        .acos();
+                    let out_req_h = outgoing_tool
+                        .map(|t| t.min_bed_clearance_height_mm(out_gamma))
+                        .unwrap_or(0.0);
+                    let out_safe_h = if out_req_h > 1.0e-4 {
+                        h_bed_zero + out_req_h + BED_TRAVEL_CLEARANCE_MARGIN_MM
+                    } else {
+                        f32::NEG_INFINITY
+                    };
+                    let post_tc_start_preview = if gcfg.tool_change_hop_before {
+                        bed_basis.unproject_uvh(u_prev, v_prev, h_clear_base.max(out_safe_h))
+                    } else {
+                        prev_bed
+                    };
+                    let (in_safe_h, in_direct_violates) = eval_swept_travel_bed_clearance(
+                        post_tc_start_preview,
+                        chain_start_bed,
+                        curr_nozzle_axis_bed,
+                        chain_start_nozzle,
+                        None,
+                        bed_basis,
+                        h_bed_zero,
+                        incoming_tool,
+                        &mcfg,
+                        tm.max_tilt_deg,
+                    );
+                    let h_clear = h_clear_base.max(out_safe_h).max(in_safe_h);
                     let p_lift = bed_basis.unproject_uvh(u_prev, v_prev, h_clear);
                     let p_above = bed_basis.unproject_uvh(u_next, v_next, h_clear);
 
@@ -6215,12 +6521,61 @@ fn plan_and_emit_gcode_core(
                     };
 
                     // 2. Post-toolchange move(s) (emitted with incoming `chain_tool_id` immediately after `T{id}`)
-                    if gcfg.tool_change_approach_after {
-                        let mid_len = (p_above - post_tc_start_bed).length().max(1.0e-4);
+                    if gcfg.tool_change_approach_after || in_direct_violates {
+                        let mut approach_start_bed = post_tc_start_bed;
+                        let mut approach_retract_before = post_tc_retract_before;
+                        if !gcfg.tool_change_hop_before
+                            && in_direct_violates
+                            && bed_basis.project_uvh(post_tc_start_bed).2 < h_clear - 1.0e-3
+                        {
+                            let lift_dist = (p_lift - post_tc_start_bed).length().max(1.0e-4);
+                            layer_segments.push(PlannedSegment {
+                                p0_local: to_local_pos(post_tc_start_bed),
+                                p1_local: to_local_pos(p_lift),
+                                p0_bed: post_tc_start_bed,
+                                p1_bed: p_lift,
+                                nozzle_local_0: to_local_dir(curr_nozzle_axis_bed),
+                                nozzle_local_1: to_local_dir(curr_nozzle_axis_bed),
+                                nozzle_bed_0: curr_nozzle_axis_bed,
+                                nozzle_bed_1: curr_nozzle_axis_bed,
+                                b0_deg: 0.0,
+                                c0_deg: 0.0,
+                                b1_deg: 0.0,
+                                c1_deg: 0.0,
+                                kind: PlannedMoveKind::ZHop,
+                                tool_id: chain_tool_id,
+                                filament_slot: chain.filament_slot,
+                                wall_index: 0,
+                                width_mm: chain_nozzle_diam * 0.35,
+                                height_mm: lift_dist,
+                                length_mm: lift_dist,
+                                nominal_speed_mms: gcfg.z_hop_speed_mms,
+                                entry_speed_mms: 0.0,
+                                cruise_speed_mms: gcfg.z_hop_speed_mms,
+                                exit_speed_mms: 0.0,
+                                accel_mms2: gcfg.travel_accel_mms2,
+                                duration_s: (lift_dist / gcfg.z_hop_speed_mms.max(1.0)).max(1.0e-4),
+                                delta_e_mm: 0.0,
+                                volumetric_flow_mm3s: 0.0,
+                                extrusion_multiplier: 0.0,
+                                pressure_advance_s: 0.0,
+                                melt_pressure_mm3s: 0.0,
+                                retract_before_mm: post_tc_retract_before,
+                                unretract_after_mm: 0.0,
+                                tool_iso_angle_deg: 0.0,
+                                uses_surface_normal: false,
+                                sdf_mm_0: 0.0,
+                                sdf_mm: 0.0,
+                                sdf_mm_1: 0.0,
+                            });
+                            approach_start_bed = p_lift;
+                            approach_retract_before = 0.0;
+                        }
+                        let mid_len = (p_above - approach_start_bed).length().max(1.0e-4);
                         layer_segments.push(PlannedSegment {
-                            p0_local: to_local_pos(post_tc_start_bed),
+                            p0_local: to_local_pos(approach_start_bed),
                             p1_local: to_local_pos(p_above),
-                            p0_bed: post_tc_start_bed,
+                            p0_bed: approach_start_bed,
                             p1_bed: p_above,
                             nozzle_local_0: to_local_dir(curr_nozzle_axis_bed),
                             nozzle_local_1: to_local_dir(chain_start_nozzle),
@@ -6248,7 +6603,7 @@ fn plan_and_emit_gcode_core(
                             extrusion_multiplier: 0.0,
                             pressure_advance_s: 0.0,
                             melt_pressure_mm3s: 0.0,
-                            retract_before_mm: post_tc_retract_before,
+                            retract_before_mm: approach_retract_before,
                             unretract_after_mm: 0.0,
                             tool_iso_angle_deg: 0.0,
                             uses_surface_normal: false,
@@ -6354,10 +6709,24 @@ fn plan_and_emit_gcode_core(
                     };
                     let corridor_blocked = corridor_obs_h
                         .is_some_and(|obs_h| obs_h > min_endpoint_h - 0.15);
+                    let chain_tool = lookup_tool_config(config, chain_tool_id);
+                    let (bed_safe_h, bed_blocked) = eval_swept_travel_bed_clearance(
+                        prev_bed,
+                        chain_start_bed,
+                        curr_nozzle_axis_bed,
+                        chain_start_nozzle,
+                        None,
+                        bed_basis,
+                        h_bed_zero,
+                        chain_tool,
+                        &mcfg,
+                        tm.max_tilt_deg,
+                    );
 
                     let needs_retract = travel_dist > min_retract_travel_mm
                         || support_boundary_crossing
-                        || corridor_blocked;
+                        || corridor_blocked
+                        || bed_blocked;
                     let is_infill_to_infill = matches!(
                         chain.base_kind,
                         PlannedMoveKind::SolidInfill | PlannedMoveKind::SparseInfill
@@ -6368,6 +6737,7 @@ fn plan_and_emit_gcode_core(
                         )
                     });
                     let use_z_hop = corridor_blocked
+                        || bed_blocked
                         || (gcfg.z_hop_mm > 1.0e-3
                             && ((needs_retract && !is_infill_to_infill)
                                 || support_boundary_crossing));
@@ -6375,15 +6745,15 @@ fn plan_and_emit_gcode_core(
                     if use_z_hop {
                         let hop_margin = gcfg.z_hop_mm.max(0.30);
                         // When clearing an obstacle or performing a Z-hop across non-planar terrain,
-                        // lift and drop strictly along `up_bed` when `corridor_blocked` so the Z-hop
-                        // lift/drop legs stay within their start/end `(u, v)` columns and never tilt
-                        // laterally into adjacent steeper walls!
-                        let lift_dir = if corridor_blocked {
+                        // lift and drop strictly along `up_bed` when `corridor_blocked || bed_blocked`
+                        // so the Z-hop lift/drop legs stay within their start/end `(u, v)` columns
+                        // and keep tilted toolheads above `min_bed_clearance_height_mm`.
+                        let lift_dir = if corridor_blocked || bed_blocked {
                             up_bed
                         } else {
                             curr_nozzle_axis_bed.try_normalize().unwrap_or(up_bed)
                         };
-                        let drop_dir = if corridor_blocked {
+                        let drop_dir = if corridor_blocked || bed_blocked {
                             up_bed
                         } else {
                             chain_start_nozzle.try_normalize().unwrap_or(up_bed)
@@ -6391,7 +6761,8 @@ fn plan_and_emit_gcode_core(
 
                         let mut h_peak = h_prev
                             .max(h_next)
-                            .max(corridor_obs_h.unwrap_or(h_prev.max(h_next)));
+                            .max(corridor_obs_h.unwrap_or(h_prev.max(h_next)))
+                            .max(bed_safe_h - hop_margin);
                         let lift_cos = lift_dir.dot(up_bed).max(0.35);
                         let drop_cos = drop_dir.dot(up_bed).max(0.35);
 
@@ -6598,10 +6969,40 @@ fn plan_and_emit_gcode_core(
                 } else {
                     0.40
                 };
-                let h_clear = h_next + hop_margin;
+                let chain_tool = lookup_tool_config(config, chain_tool_id);
+                let (mut init_bed_safe_h, init_bed_blocked) = eval_swept_travel_bed_clearance(
+                    chain_start_bed,
+                    chain_start_bed,
+                    curr_nozzle_axis_bed,
+                    chain_start_nozzle,
+                    None,
+                    bed_basis,
+                    h_bed_zero,
+                    chain_tool,
+                    &mcfg,
+                    tm.max_tilt_deg,
+                );
+                if tool_changed {
+                    let outgoing_tool = lookup_tool_config(config, curr_planned_tool_id);
+                    let out_gamma = curr_nozzle_axis_bed
+                        .try_normalize()
+                        .unwrap_or(up_bed)
+                        .dot(up_bed)
+                        .clamp(-1.0, 1.0)
+                        .acos();
+                    let out_req_h = outgoing_tool
+                        .map(|t| t.min_bed_clearance_height_mm(out_gamma))
+                        .unwrap_or(0.0);
+                    if out_req_h > 1.0e-4 {
+                        init_bed_safe_h = init_bed_safe_h
+                            .max(h_bed_zero + out_req_h + BED_TRAVEL_CLEARANCE_MARGIN_MM);
+                    }
+                }
+                let h_clear = (h_next + hop_margin).max(init_bed_safe_h);
                 let p_above = bed_basis.unproject_uvh(u_next, v_next, h_clear);
 
                 if tool_changed && gcfg.tool_change_hop_before {
+                    let lift_dist = (h_clear - h_next).max(hop_margin);
                     let p_init_lift = bed_basis.unproject_uvh(u_next, v_next, h_clear);
                     layer_segments.push(PlannedSegment {
                         p0_local: to_local_pos(chain_start_bed),
@@ -6621,14 +7022,14 @@ fn plan_and_emit_gcode_core(
                         filament_slot: chain.filament_slot,
                         wall_index: 0,
                         width_mm: chain_nozzle_diam * 0.35,
-                        height_mm: hop_margin,
-                        length_mm: hop_margin,
+                        height_mm: lift_dist,
+                        length_mm: lift_dist,
                         nominal_speed_mms: gcfg.z_hop_speed_mms,
                         entry_speed_mms: 0.0,
                         cruise_speed_mms: gcfg.z_hop_speed_mms,
                         exit_speed_mms: 0.0,
                         accel_mms2: gcfg.travel_accel_mms2,
-                        duration_s: (hop_margin / gcfg.z_hop_speed_mms.max(1.0)).max(1.0e-4),
+                        duration_s: (lift_dist / gcfg.z_hop_speed_mms.max(1.0)).max(1.0e-4),
                         delta_e_mm: 0.0,
                         volumetric_flow_mm3s: 0.0,
                         extrusion_multiplier: 0.0,
@@ -6655,15 +7056,20 @@ fn plan_and_emit_gcode_core(
                     0.0
                 };
 
-                if tool_changed && gcfg.tool_change_approach_after {
+                if (tool_changed && gcfg.tool_change_approach_after) || init_bed_blocked {
+                    let approach_nozzle_0 = if init_bed_blocked {
+                        curr_nozzle_axis_bed
+                    } else {
+                        chain_start_nozzle
+                    };
                     layer_segments.push(PlannedSegment {
                         p0_local: to_local_pos(p_above),
                         p1_local: to_local_pos(p_above),
                         p0_bed: p_above,
                         p1_bed: p_above,
-                        nozzle_local_0: to_local_dir(chain_start_nozzle),
+                        nozzle_local_0: to_local_dir(approach_nozzle_0),
                         nozzle_local_1: to_local_dir(chain_start_nozzle),
-                        nozzle_bed_0: chain_start_nozzle,
+                        nozzle_bed_0: approach_nozzle_0,
                         nozzle_bed_1: chain_start_nozzle,
                         b0_deg: 0.0,
                         c0_deg: 0.0,
@@ -7186,6 +7592,21 @@ fn plan_and_emit_gcode_core(
         );
     }
 
+    for (step_idx, layer) in planned_layers.iter_mut().enumerate() {
+        let obj_idx = scheduled_steps[step_idx].obj_idx;
+        let taken = std::mem::take(&mut layer.segments);
+        layer.segments = enforce_travel_bed_clearance_post_ik(
+            taken,
+            bed_basis,
+            h_bed_zero,
+            config,
+            &gcfg,
+            &mcfg,
+            |tid, is_sup| lookup_tool_by_id(tid, is_sup).max_tilt_deg,
+            |p_bed| map_local_pos(obj_idx, p_bed),
+        );
+    }
+
     if num_threads <= 1 || num_planned_layers < 8 {
         for layer in &mut planned_layers {
             let (j_cnt, max_z_spd) =
@@ -7247,7 +7668,26 @@ fn plan_and_emit_gcode_core(
             let wipe_len = (last_ext.pressure_advance_s * last_ext.exit_speed_mms + nozzle_diam_mm)
                 .clamp(min_wipe_len, max_wipe_len);
             let p_wipe = last_ext.p1_bed + back_dir * wipe_len;
-            let p_clear = p_wipe + last_ext.nozzle_bed_1.try_normalize().unwrap_or(up_bed) * 2.0;
+            let mut p_clear =
+                p_wipe + last_ext.nozzle_bed_1.try_normalize().unwrap_or(up_bed) * 2.0;
+            let end_gamma = last_ext
+                .nozzle_bed_1
+                .try_normalize()
+                .unwrap_or(up_bed)
+                .dot(up_bed)
+                .clamp(-1.0, 1.0)
+                .acos();
+            let end_req_h = lookup_tool_config(config, last_ext.tool_id)
+                .map(|t| t.min_bed_clearance_height_mm(end_gamma))
+                .unwrap_or(0.0);
+            if end_req_h > 1.0e-4 {
+                let end_safe_h = h_bed_zero + end_req_h + BED_TRAVEL_CLEARANCE_MARGIN_MM;
+                let h_clear_cur = bed_basis.project_uvh(p_clear).2;
+                if h_clear_cur < end_safe_h {
+                    p_clear += up_bed * (end_safe_h - h_clear_cur);
+                }
+            }
+            let end_clear_len = (p_clear - p_wipe).length().max(2.0);
 
             last_layer.segments.push(PlannedSegment {
                 p0_local: to_local_pos(last_ext.p1_bed),
@@ -7307,14 +7747,14 @@ fn plan_and_emit_gcode_core(
                 filament_slot: last_ext.filament_slot,
                 wall_index: 0,
                 width_mm: nozzle_diam_mm * 0.35,
-                height_mm: 2.0,
-                length_mm: 2.0,
+                height_mm: end_clear_len,
+                length_mm: end_clear_len,
                 nominal_speed_mms: gcfg.z_hop_speed_mms,
                 entry_speed_mms: 0.0,
                 cruise_speed_mms: gcfg.z_hop_speed_mms,
                 exit_speed_mms: 0.0,
                 accel_mms2: gcfg.travel_accel_mms2,
-                duration_s: (2.0 / gcfg.z_hop_speed_mms.max(1.0)).max(1.0e-4),
+                duration_s: (end_clear_len / gcfg.z_hop_speed_mms.max(1.0)).max(1.0e-4),
                 delta_e_mm: 0.0,
                 volumetric_flow_mm3s: 0.0,
                 extrusion_multiplier: 0.0,
@@ -8752,10 +9192,70 @@ pub fn combine_planned_objects_into_plate_result(
     let mut m73_tracker = M73ProgressTracker::new(emit_m73, total_time_s.max(0.0) as f64);
     m73_tracker.emit_start(&mut out);
 
+    let bed_basis = BedUpBasis::from_up_bed(up_bed);
+    let (_, _, h_bed_zero) = bed_basis.project_uvh(config.scene_to_gcode_offset());
+
     for (idx, (obj_name, p, _)) in planned_objects.iter().enumerate() {
         out.push_str(&format!("\n; === OBJECT {}: {} ===\n", idx + 1, obj_name));
         if idx > 0 {
-            let safe_z = (bbox_max.z + gcfg.z_hop_mm.max(2.0)).min(config.bed.height_z);
+            let mut inter_obj_bed_safe_h = 0.0_f32;
+            let prev_last_opt = planned_objects[idx - 1]
+                .1
+                .layers
+                .iter()
+                .rev()
+                .flat_map(|l| l.segments.iter().rev())
+                .next();
+            let next_first_opt = p.layers.iter().flat_map(|l| l.segments.iter()).next();
+            if let (Some(prev_last), Some(next_first)) = (prev_last_opt, next_first_opt) {
+                let prev_tool = lookup_tool_config(config, prev_last.tool_id);
+                let next_tool = lookup_tool_config(config, next_first.tool_id);
+                let prev_tilt_max = prev_tool
+                    .map(|t| t.max_angle_from_bed_normal_deg)
+                    .unwrap_or(45.0);
+                let next_tilt_max = next_tool
+                    .map(|t| t.max_angle_from_bed_normal_deg)
+                    .unwrap_or(45.0);
+                let rot_opt = if config.machine.kinematics_mode.is_five_axis() {
+                    Some((
+                        (prev_last.b1_deg, prev_last.c1_deg),
+                        (next_first.b0_deg, next_first.c0_deg),
+                    ))
+                } else {
+                    None
+                };
+                let (h_prev_safe, _) = eval_swept_travel_bed_clearance(
+                    prev_last.p1_bed,
+                    next_first.p0_bed,
+                    prev_last.nozzle_bed_1,
+                    next_first.nozzle_bed_0,
+                    rot_opt,
+                    bed_basis,
+                    h_bed_zero,
+                    prev_tool,
+                    &config.machine,
+                    prev_tilt_max,
+                );
+                let (h_next_safe, _) = eval_swept_travel_bed_clearance(
+                    prev_last.p1_bed,
+                    next_first.p0_bed,
+                    prev_last.nozzle_bed_1,
+                    next_first.nozzle_bed_0,
+                    rot_opt,
+                    bed_basis,
+                    h_bed_zero,
+                    next_tool,
+                    &config.machine,
+                    next_tilt_max,
+                );
+                let req_safe = h_prev_safe.max(h_next_safe);
+                if req_safe.is_finite() {
+                    inter_obj_bed_safe_h = req_safe - h_bed_zero;
+                }
+            }
+            let safe_z = (bbox_max.z + gcfg.z_hop_mm.max(2.0))
+                .max(inter_obj_bed_safe_h)
+                .min(config.bed.height_z);
             let z_feed = (gcfg.z_hop_speed_mms * 60.0).max(120.0);
             out.push_str(&format!(
                 "G0 Z{safe_z:.3} F{z_feed:.0} ; Safe inter-object Z clearance\n"
@@ -11674,5 +12174,329 @@ mod tests {
             plan_and_emit_gcode_for_object("CornerDirect", 4, &raw, corner_tf, &cfg);
         assert!(!center_dir.kinematics_limits.active_maxwell);
         assert!((center_dir.max_speed_mms - corner_dir.max_speed_mms).abs() < 1.0e-3);
+    }
+
+    #[test]
+    fn test_bed_collision_avoidance_forces_zhop_on_low_tilted_travel_and_rotary_sweep() {
+        let tilt_rad = 45.0_f32.to_radians();
+        let make_tilted_pt = |x: f32, y: f32, z: f32, sign_x: f32| ToolpathPoint {
+            x,
+            y,
+            z,
+            nx: sign_x * tilt_rad.sin(),
+            ny: 0.0,
+            nz: tilt_rad.cos(),
+            width_mm: 0.42,
+            height_mm: 0.20,
+            tool_iso_angle_deg: 0.0,
+            uses_surface_normal: false,
+            sdf_mm: 0.0,
+        };
+
+        // Two short low paths at z = 3.0 mm tilted 45 deg toward +X and -X.
+        // Default tool has min_bed_clearance_height_mm(45 deg) = 22*sin(45) - 18*cos(45) ~ 2.828 mm,
+        // so with BED_TRAVEL_CLEARANCE_MARGIN_MM (0.50), required travel height is ~3.328 mm > 3.0 mm.
+        let path_pos = ExtrusionPath {
+            feature_kind: 0,
+            wall_index: 0,
+            filament_slot: 0,
+            is_closed: false,
+            total_length_mm: 4.0,
+            mean_width_mm: 0.42,
+            points: vec![
+                make_tilted_pt(-10.0, 0.0, 3.0, 1.0),
+                make_tilted_pt(-6.0, 0.0, 3.0, 1.0),
+            ],
+        };
+        let path_neg = ExtrusionPath {
+            feature_kind: 0,
+            wall_index: 0,
+            filament_slot: 0,
+            is_closed: false,
+            total_length_mm: 4.0,
+            mean_width_mm: 0.42,
+            points: vec![
+                make_tilted_pt(6.0, 0.0, 3.0, -1.0),
+                make_tilted_pt(10.0, 0.0, 3.0, -1.0),
+            ],
+        };
+        let raw = ObjectToolpathsResult {
+            valid: true,
+            total_path_count: 2,
+            outer_wall_count: 2,
+            inner_wall_count: 0,
+            solid_infill_count: 0,
+            sparse_infill_count: 0,
+            bridge_count: 0,
+            wave_overhang_count: 0,
+            support_count: 0,
+            support_interface_count: 0,
+            layers: vec![LayerToolpaths {
+                layer_index: 0,
+                branch_id: 0,
+                isovalue: 3.0,
+                paths: vec![path_pos, path_neg],
+            }],
+        };
+
+        for mode in [
+            FiveAxisKinematicsMode::FiveAxisBC,
+            FiveAxisKinematicsMode::FiveAxisTiltingBedAB,
+        ] {
+            let mut cfg = SlicerConfig::default();
+            cfg.gcode.enable_auto_brim = false;
+            cfg.gcode.brim_width_mm = 0.0;
+            cfg.gcode.wipe_length_mm = 0.0;
+            cfg.gcode.pre_retract_taper_mm = 0.0;
+            cfg.gcode.z_hop_mm = 0.0; // Only bed-collision avoidance can force Z-hops!
+            cfg.gcode.gcode_origin_at_bed_center = true;
+            cfg.machine.kinematics_mode = mode;
+            cfg.machine.b_min_deg = -65.0;
+            cfg.machine.b_max_deg = 65.0;
+            cfg.machine.a_min_deg = -65.0;
+            cfg.machine.a_max_deg = 65.0;
+            cfg.machine.orientation_smoothing_window_mm = 0.0;
+            cfg.tools[0].max_angle_from_bed_normal_deg = 60.0;
+
+            let tool = &cfg.tools[0];
+            let res =
+                plan_and_emit_gcode_for_object("BedAvoid", 1, &raw, Transform::IDENTITY, &cfg);
+            let segs = &res.layers[0].segments;
+
+            // Find the inter-path travel between the two chains
+            let mid_travel_idx = segs
+                .iter()
+                .position(|s| {
+                    s.kind == PlannedMoveKind::Travel && (s.p1_bed.x - s.p0_bed.x).abs() > 5.0
+                })
+                .expect("Expected inter-path Travel segment");
+            assert!(
+                mid_travel_idx >= 1 && mid_travel_idx + 1 < segs.len(),
+                "mode={mode:?}: Expected ZHop lift and drop bracketing tilted Travel"
+            );
+            let lift = &segs[mid_travel_idx - 1];
+            let mid = &segs[mid_travel_idx];
+            let drop = &segs[mid_travel_idx + 1];
+            assert_eq!(lift.kind, PlannedMoveKind::ZHop, "mode={mode:?}: expected ZHop lift");
+            assert_eq!(drop.kind, PlannedMoveKind::ZHop, "mode={mode:?}: expected ZHop drop");
+
+            // Lift and drop must hold rotary orientation constant
+            assert!((lift.b0_deg - lift.b1_deg).abs() < 1.0e-3);
+            assert!((lift.c0_deg - lift.c1_deg).abs() < 1.0e-3);
+            assert!((drop.b0_deg - drop.b1_deg).abs() < 1.0e-3);
+            assert!((drop.c0_deg - drop.c1_deg).abs() < 1.0e-3);
+
+            // Every sampled posture along every Travel segment must clear the bed envelope
+            for s in segs.iter().filter(|s| s.kind == PlannedMoveKind::Travel) {
+                for k in 0..=16 {
+                    let t = k as f32 / 16.0;
+                    let p_t = s.p0_bed.lerp(s.p1_bed, t);
+                    let a_t = cfg.machine.bc_deg_to_nozzle_axis(
+                        s.b0_deg + t * (s.b1_deg - s.b0_deg),
+                        s.c0_deg + t * (s.c1_deg - s.c0_deg),
+                    );
+                    let gamma_t = a_t.dot(Vec3::Z).clamp(-1.0, 1.0).acos();
+                    let req = tool.min_bed_clearance_height_mm(gamma_t);
+                    if req > 1.0e-4 {
+                        assert!(
+                            p_t.z >= req + 0.45,
+                            "mode={mode:?}, t={t:.2}: travel z={:.3} < req={req:.3} + 0.45 (gamma={:.1} deg)",
+                            p_t.z,
+                            gamma_t.to_degrees()
+                        );
+                    }
+                }
+            }
+            assert!(
+                mid.p0_bed.z >= tool.min_bed_clearance_height_mm(tilt_rad) + 0.45,
+                "mode={mode:?}: elevated travel z={:.3} too low",
+                mid.p0_bed.z
+            );
+        }
+    }
+
+    #[test]
+    fn test_bed_collision_avoidance_tool_change_respects_bulky_incoming_tool() {
+        let tilt_rad = 45.0_f32.to_radians();
+        let make_tilted_pt = |x: f32, y: f32, z: f32| ToolpathPoint {
+            x,
+            y,
+            z,
+            nx: tilt_rad.sin(),
+            ny: 0.0,
+            nz: tilt_rad.cos(),
+            width_mm: 0.42,
+            height_mm: 0.20,
+            tool_iso_angle_deg: 0.0,
+            uses_surface_normal: false,
+            sdf_mm: 0.0,
+        };
+        let p0 = ExtrusionPath {
+            feature_kind: 0,
+            wall_index: 0,
+            filament_slot: 0,
+            is_closed: false,
+            total_length_mm: 4.0,
+            mean_width_mm: 0.42,
+            points: vec![make_tilted_pt(-8.0, 0.0, 3.0), make_tilted_pt(-4.0, 0.0, 3.0)],
+        };
+        let p1 = ExtrusionPath {
+            feature_kind: 0,
+            wall_index: 0,
+            filament_slot: 1,
+            is_closed: false,
+            total_length_mm: 4.0,
+            mean_width_mm: 0.42,
+            points: vec![make_tilted_pt(4.0, 0.0, 3.0), make_tilted_pt(8.0, 0.0, 3.0)],
+        };
+        let raw = ObjectToolpathsResult {
+            valid: true,
+            total_path_count: 2,
+            outer_wall_count: 2,
+            inner_wall_count: 0,
+            solid_infill_count: 0,
+            sparse_infill_count: 0,
+            bridge_count: 0,
+            wave_overhang_count: 0,
+            support_count: 0,
+            support_interface_count: 0,
+            layers: vec![LayerToolpaths {
+                layer_index: 0,
+                branch_id: 0,
+                isovalue: 3.0,
+                paths: vec![p0, p1],
+            }],
+        };
+
+        let mut cfg = SlicerConfig::default();
+        cfg.gcode.enable_auto_brim = false;
+        cfg.gcode.brim_width_mm = 0.0;
+        cfg.gcode.wipe_length_mm = 0.0;
+        cfg.gcode.pre_retract_taper_mm = 0.0;
+        cfg.gcode.z_hop_mm = 0.40;
+        cfg.gcode.tool_change_hop_before = false;
+        cfg.gcode.tool_change_approach_after = false;
+        cfg.gcode.gcode_origin_at_bed_center = true;
+        cfg.machine.kinematics_mode = FiveAxisKinematicsMode::FiveAxisBC;
+        cfg.machine.b_min_deg = -65.0;
+        cfg.machine.b_max_deg = 65.0;
+
+        let mut slim = crate::config::ToolConfig::standard_tool(0, "Slim", 0.40, 210.0);
+        slim.max_angle_from_bed_normal_deg = 60.0;
+        slim.clearance_profile_xz = vec![
+            crate::config::ClearancePointXZ::new(0.5, 0.0),
+            crate::config::ClearancePointXZ::new(5.0, 15.0),
+        ];
+        let mut bulky = crate::config::ToolConfig::standard_tool(1, "Bulky", 0.40, 210.0);
+        bulky.max_angle_from_bed_normal_deg = 60.0;
+        bulky.clearance_profile_xz = vec![
+            crate::config::ClearancePointXZ::new(0.5, 0.0),
+            crate::config::ClearancePointXZ::new(25.0, 12.0),
+        ];
+        cfg.tools = vec![slim, bulky];
+        cfg.filament_slots = vec![
+            crate::config::ThreeMfFilamentSlot::default_for_slot(0, 0),
+            crate::config::ThreeMfFilamentSlot::default_for_slot(1, 1),
+        ];
+
+        let res = plan_and_emit_gcode_for_object("TCBedAvoid", 1, &raw, Transform::IDENTITY, &cfg);
+        let tc_travel = res.layers[0]
+            .segments
+            .iter()
+            .find(|s| {
+                s.kind == PlannedMoveKind::Travel
+                    && s.tool_id == 1
+                    && (s.p1_bed.x - s.p0_bed.x).abs() > 2.0
+            })
+            .expect("Expected post-toolchange Travel segment for Tool 1");
+        assert!(
+            tc_travel.p0_bed.z >= 9.65 && tc_travel.p1_bed.z >= 9.65,
+            "Expected bulky incoming tool travel height >= 9.65 mm, got z0={:.3}, z1={:.3}",
+            tc_travel.p0_bed.z,
+            tc_travel.p1_bed.z
+        );
+    }
+
+    #[test]
+    fn test_bed_collision_avoidance_sequential_multi_object_safe_z() {
+        let tilt_rad = 45.0_f32.to_radians();
+        let make_tilted_pt = |x: f32, y: f32, z: f32| ToolpathPoint {
+            x,
+            y,
+            z,
+            nx: tilt_rad.sin(),
+            ny: 0.0,
+            nz: tilt_rad.cos(),
+            width_mm: 0.42,
+            height_mm: 0.20,
+            tool_iso_angle_deg: 0.0,
+            uses_surface_normal: false,
+            sdf_mm: 0.0,
+        };
+        let raw = ObjectToolpathsResult {
+            valid: true,
+            total_path_count: 1,
+            outer_wall_count: 1,
+            inner_wall_count: 0,
+            solid_infill_count: 0,
+            sparse_infill_count: 0,
+            bridge_count: 0,
+            wave_overhang_count: 0,
+            support_count: 0,
+            support_interface_count: 0,
+            layers: vec![LayerToolpaths {
+                layer_index: 0,
+                branch_id: 0,
+                isovalue: 3.0,
+                paths: vec![ExtrusionPath {
+                    feature_kind: 0,
+                    wall_index: 0,
+                    filament_slot: 0,
+                    is_closed: false,
+                    total_length_mm: 4.0,
+                    mean_width_mm: 0.42,
+                    points: vec![make_tilted_pt(0.0, 0.0, 3.0), make_tilted_pt(4.0, 0.0, 3.0)],
+                }],
+            }],
+        };
+
+        let mut cfg = SlicerConfig::default();
+        cfg.gcode.emit_thumbnails = false;
+        cfg.gcode.enable_auto_brim = false;
+        cfg.gcode.brim_width_mm = 0.0;
+        cfg.gcode.gcode_origin_at_bed_center = true;
+        cfg.machine.kinematics_mode = FiveAxisKinematicsMode::FiveAxisBC;
+        cfg.machine.b_min_deg = -65.0;
+        cfg.machine.b_max_deg = 65.0;
+        cfg.tools[0].max_angle_from_bed_normal_deg = 60.0;
+        cfg.tools[0].clearance_profile_xz = vec![
+            crate::config::ClearancePointXZ::new(0.5, 0.0),
+            crate::config::ClearancePointXZ::new(25.0, 12.0),
+        ];
+
+        let tf_a = Transform::from_xyz(-30.0, 0.0, 0.0);
+        let tf_b = Transform::from_xyz(30.0, 0.0, 0.0);
+        let planned_a = plan_and_emit_gcode_for_object("ObjA", 1, &raw, tf_a, &cfg);
+        let planned_b = plan_and_emit_gcode_for_object("ObjB", 2, &raw, tf_b, &cfg);
+        let combined = combine_planned_objects_into_plate_result(
+            &[
+                ("ObjA".to_string(), planned_a, tf_a),
+                ("ObjB".to_string(), planned_b, tf_b),
+            ],
+            &cfg,
+        );
+        let safe_z_line = combined
+            .gcode_text
+            .lines()
+            .find(|l| l.contains("Safe inter-object Z clearance"))
+            .expect("Expected Safe inter-object Z clearance line");
+        let safe_z = safe_z_line
+            .split_whitespace()
+            .find_map(|tok| tok.strip_prefix('Z')?.parse::<f32>().ok())
+            .expect("Expected Z coordinate in Safe inter-object Z clearance line");
+        assert!(
+            safe_z >= 9.65,
+            "Expected inter-object safe_z >= 9.65 mm for bulky tilted tool, got {safe_z:.3} ({safe_z_line})"
+        );
     }
 }

@@ -2985,47 +2985,46 @@ std::vector<float> SlicerBackend::objectVertexToolAxes(std::uint64_t objectId) c
         if (!toolRotational) {
             return 0.0f;
         }
+        float gammaMax = std::clamp(maxToolTiltRad, 0.0f, 85.0f * kDegToRad);
+        if (gammaMax <= 1.0e-5f) {
+            return gammaMax;
+        }
         const float hBedMm = std::max(0.0f, dotVec3(pos, bedNormal) - minAxialBed);
-        float gammaMax = maxToolTiltRad;
+        auto clampStageRZ = [&](float r, float z) {
+            if (r <= 1.0e-4f || z <= 1.0e-3f) {
+                return;
+            }
+            const float hypotRZ = std::hypot(r, z);
+            const float phi = std::atan2(z, r);
+            const float ratio = std::clamp(hBedMm / std::max(hypotRZ, 1.0e-5f), 0.0f, 1.0f);
+            const float allowed = phi + std::asin(ratio);
+            gammaMax = std::min(gammaMax, allowed);
+        };
         if (activeTool.clearance_mode == 1) {
+            const float zTop = std::max(1.0f, activeTool.cone_height_mm);
+            const float r0 = std::max(
+                {activeTool.cone_tip_radius_mm, 0.5f * activeTool.nozzle_diameter_mm, 0.2f});
             const float thetaRad =
                 std::clamp(activeTool.cone_half_angle_deg, 5.0f, 80.0f) * kDegToRad;
-            const float alphaRad = std::max(0.0f, 0.5f * kPi - thetaRad);
-            if (hBedMm < 2.0f) {
-                const float t = std::clamp(hBedMm / 2.0f, 0.0f, 1.0f);
-                gammaMax = std::min(gammaMax, alphaRad + (gammaMax - alphaRad) * t);
-            } else {
-                gammaMax = std::min(gammaMax, alphaRad);
+            const float rTop = r0 + zTop * std::tan(thetaRad);
+            clampStageRZ(rTop, zTop);
+        } else if (activeTool.clearance_mode == 2) {
+            const float zTop = std::max(1.0f, activeTool.rect_height_mm);
+            const float wx0 = std::max(
+                {activeTool.rect_tip_half_width_x_mm, 0.5f * activeTool.nozzle_diameter_mm, 0.2f});
+            const float wy0 = std::max(
+                {activeTool.rect_tip_half_width_y_mm, 0.5f * activeTool.nozzle_diameter_mm, 0.2f});
+            const float thetaXRad =
+                std::clamp(activeTool.rect_half_angle_x_deg, 5.0f, 80.0f) * kDegToRad;
+            const float thetaYRad =
+                std::clamp(activeTool.rect_half_angle_y_deg, 5.0f, 80.0f) * kDegToRad;
+            const float wxTop = wx0 + zTop * std::tan(thetaXRad);
+            const float wyTop = wy0 + zTop * std::tan(thetaYRad);
+            clampStageRZ(std::max(wxTop, wyTop), zTop);
+        } else {
+            for (const auto& pt : activeTool.clearance_profile_xz) {
+                clampStageRZ(std::max(0.0f, pt.x_radius_mm), std::max(0.0f, pt.z_height_mm));
             }
-            return std::max(0.0f, gammaMax);
-        }
-        if (activeTool.clearance_mode == 2) {
-            const float thetaDeg = std::max(
-                std::clamp(activeTool.rect_half_angle_x_deg, 5.0f, 80.0f),
-                std::clamp(activeTool.rect_half_angle_y_deg, 5.0f, 80.0f));
-            const float alphaRad = std::max(0.0f, (90.0f - thetaDeg) * kDegToRad);
-            if (hBedMm < 2.0f) {
-                const float t = std::clamp(hBedMm / 2.0f, 0.0f, 1.0f);
-                gammaMax = std::min(gammaMax, alphaRad + (gammaMax - alphaRad) * t);
-            } else {
-                gammaMax = std::min(gammaMax, alphaRad);
-            }
-            return std::max(0.0f, gammaMax);
-        }
-        for (const auto& pt : activeTool.clearance_profile_xz) {
-            const float r = pt.x_radius_mm;
-            const float z = pt.z_height_mm;
-            if (r <= 1.0e-5f && z <= 1.0e-5f) {
-                continue;
-            }
-            const float rho = std::sqrt(r * r + z * z);
-            if (hBedMm >= rho) {
-                continue;
-            }
-            const float phi = std::atan2(z, std::max(r, 1.0e-6f));
-            const float ratio = std::clamp(-hBedMm / rho, -1.0f, 1.0f);
-            const float allowed = std::max(0.0f, std::asin(ratio) + phi);
-            gammaMax = std::min(gammaMax, allowed);
         }
         return std::max(0.0f, gammaMax);
     };

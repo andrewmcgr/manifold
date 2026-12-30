@@ -7941,6 +7941,172 @@ mod tests {
     }
 
     #[test]
+    fn test_object_vertex_tool_axes_bed_safe_tilt_increases_with_height() {
+        let _guard = TEST_BACKEND_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let prev_shell_spec = ffi::get_shell_path_spec();
+        ffi::set_order_field_mode(0); // ConstrainedNonPlanar
+        let mut spec = prev_shell_spec.clone();
+        spec.orient_outer_surfaces_to_normal = true;
+        spec.outer_surface_parallel_angle_deg = 25.0;
+        ffi::set_shell_path_spec(spec);
+
+        // Build a 45-degree-sloped truncated square pyramid (frustum) with half-width hw(z) = 24 - z
+        // so side faces have outward normal ~45 deg from +Z (nz ~ 0.707) and activate
+        // `orientOuterToNormal` in `objectVertexToolAxes`.
+        let z_levels = [0.0_f32, 1.0, 10.0, 18.0, 20.0];
+        let mut positions: Vec<f32> = Vec::with_capacity(z_levels.len() * 4 * 3);
+        for &z in &z_levels {
+            let hw = 24.0 - z;
+            for &(sx, sy) in &[(-1.0_f32, -1.0_f32), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
+                positions.extend_from_slice(&[sx * hw, sy * hw, z]);
+            }
+        }
+        let mut indices: Vec<u32> = Vec::new();
+        // Bottom cap (z = 0)
+        indices.extend_from_slice(&[0, 2, 1, 0, 3, 2]);
+        // Side bands
+        for ring in 0..(z_levels.len() as u32 - 1) {
+            let b = ring * 4;
+            let t = (ring + 1) * 4;
+            for side in 0..4u32 {
+                let s_next = (side + 1) % 4;
+                indices.extend_from_slice(&[
+                    b + side,
+                    b + s_next,
+                    t + s_next,
+                    b + side,
+                    t + s_next,
+                    t + side,
+                ]);
+            }
+        }
+        // Top cap (z = 20)
+        let top = (z_levels.len() as u32 - 1) * 4;
+        indices.extend_from_slice(&[top, top + 1, top + 2, top, top + 2, top + 3]);
+
+        let default_cfg = SlicerConfig::default();
+        let default_specs: Vec<_> = default_cfg
+            .tools
+            .iter()
+            .map(|t| t.to_ffi_tool_spec())
+            .collect();
+
+        let mut wide_tool = crate::config::ToolConfig::standard_tool(0, "Wide", 0.40, 210.0);
+        wide_tool.has_rotational_axes = true;
+        wide_tool.max_angle_from_bed_normal_deg = 60.0;
+        wide_tool.clearance_mode = crate::config::ClearanceProfileMode::PiecewiseXZ;
+        wide_tool.clearance_profile_xz = vec![
+            crate::config::ClearancePointXZ::new(0.5, 0.0),
+            crate::config::ClearancePointXZ::new(22.0, 10.0),
+        ];
+        ffi::set_machine_tools(&[wide_tool.to_ffi_tool_spec()], 0);
+        ffi::set_nozzle_axis_bed([0.0, 0.0, 1.0]);
+        ffi::set_gravity_direction_bed([0.0, 0.0, -1.0]);
+
+        let part = ffi::register_triangle_mesh("bed_safe_preview_frustum", &positions, &indices);
+        assert!(part.object_id > 0);
+        assert!(ffi::recompute_object_fields(part.object_id, 1.0, 5.0));
+
+        let obj_verts = ffi::get_object_vertices(part.object_id);
+        let solved_axes = ffi::get_object_vertex_tool_axes(part.object_id);
+        assert_eq!(solved_axes.len(), obj_verts.len() * 3);
+
+        let mut low_max_tilt_deg = 0.0_f32;
+        let mut high_max_tilt_deg = 0.0_f32;
+        let mut low_count = 0usize;
+        let mut high_count = 0usize;
+        for (i, v) in obj_verts.iter().enumerate() {
+            if v.nz <= 0.3 || v.nz >= 0.9 {
+                continue;
+            }
+            let ax = Vec3::new(
+                solved_axes[i * 3],
+                solved_axes[i * 3 + 1],
+                solved_axes[i * 3 + 2],
+            );
+            let tilt_deg = ax
+                .try_normalize()
+                .unwrap_or(Vec3::Z)
+                .dot(Vec3::Z)
+                .clamp(-1.0, 1.0)
+                .acos()
+                .to_degrees();
+            if (0.5..=1.5).contains(&v.z) {
+                low_count += 1;
+                low_max_tilt_deg = low_max_tilt_deg.max(tilt_deg);
+                let bound_deg = wide_tool
+                    .max_bed_safe_tilt_rad(v.z + 0.5, 60.0_f32.to_radians())
+                    .to_degrees();
+                assert!(
+                    tilt_deg <= bound_deg + 2.0,
+                    "Low ring vertex z={:.2} exceeded bed-safe tilt: {tilt_deg:.2} > {bound_deg:.2} + 2.0",
+                    v.z
+                );
+            } else if (17.5..=18.5).contains(&v.z) {
+                high_count += 1;
+                high_max_tilt_deg = high_max_tilt_deg.max(tilt_deg);
+            }
+        }
+        assert!(low_count > 0 && high_count > 0);
+        assert!(
+            high_max_tilt_deg > low_max_tilt_deg + 10.0,
+            "Expected higher side-wall vertices to permit larger tilt than low vertices (low={low_max_tilt_deg:.2} deg, high={high_max_tilt_deg:.2} deg)"
+        );
+
+        // Also exercise ParametricCone mode (clearance_mode == 1)
+        let mut cone_tool = wide_tool.clone();
+        cone_tool.clearance_mode = crate::config::ClearanceProfileMode::ParametricCone;
+        cone_tool.cone_tip_radius_mm = 0.5;
+        cone_tool.cone_half_angle_deg = 65.0;
+        cone_tool.cone_height_mm = 30.0;
+        ffi::set_machine_tools(&[cone_tool.to_ffi_tool_spec()], 0);
+        let cone_axes = ffi::get_object_vertex_tool_axes(part.object_id);
+        assert_eq!(cone_axes.len(), obj_verts.len() * 3);
+        let mut low_cone_tilt_deg = 0.0_f32;
+        let mut high_cone_tilt_deg = 0.0_f32;
+        for (i, v) in obj_verts.iter().enumerate() {
+            if v.nz <= 0.3 || v.nz >= 0.9 {
+                continue;
+            }
+            let ax = Vec3::new(
+                cone_axes[i * 3],
+                cone_axes[i * 3 + 1],
+                cone_axes[i * 3 + 2],
+            );
+            let tilt_deg = ax
+                .try_normalize()
+                .unwrap_or(Vec3::Z)
+                .dot(Vec3::Z)
+                .clamp(-1.0, 1.0)
+                .acos()
+                .to_degrees();
+            if (0.5..=1.5).contains(&v.z) {
+                low_cone_tilt_deg = low_cone_tilt_deg.max(tilt_deg);
+                let bound_deg = cone_tool
+                    .max_bed_safe_tilt_rad(v.z + 0.5, 60.0_f32.to_radians())
+                    .to_degrees();
+                assert!(
+                    tilt_deg <= bound_deg + 2.0,
+                    "ParametricCone low vertex z={:.2} exceeded bed-safe tilt: {tilt_deg:.2} > {bound_deg:.2} + 2.0",
+                    v.z
+                );
+            } else if (17.5..=18.5).contains(&v.z) {
+                high_cone_tilt_deg = high_cone_tilt_deg.max(tilt_deg);
+            }
+        }
+        assert!(
+            high_cone_tilt_deg > low_cone_tilt_deg + 5.0,
+            "ParametricCone expected higher tilt at upper ring (low={low_cone_tilt_deg:.2} deg, high={high_cone_tilt_deg:.2} deg)"
+        );
+
+        let _ = ffi::remove_cad_object(part.object_id);
+        ffi::set_shell_path_spec(prev_shell_spec);
+        ffi::set_machine_tools(&default_specs, default_cfg.active_tool_index as u32);
+    }
+
+    #[test]
     fn test_bridge_and_wave_overhang_generation_from_overhang_field() {
         let _guard = TEST_BACKEND_LOCK
             .lock()
