@@ -6,16 +6,16 @@ use bevy_egui::{egui, EguiContexts};
 
 use crate::bridge::ffi;
 use crate::calibration::{
-    generate_em_calibration_gcode, generate_pa_calibration_gcode,
+    compute_pa_bank_width_and_speed, generate_em_calibration_gcode, generate_pa_calibration_gcode,
     generate_transient_pressure_calibration_gcode, CalibrationUiState, CalibrationUtilityKind,
     EmCalibrationPass, PaCalibrationMode, TransientCalibrationPass,
 };
 use crate::config::{
     lookup_parameter_doc, BedShape, BedTiltRateModel, BrickLayerMode, ClearancePointXZ,
     ClearanceProfileMode, FiveAxisKinematicsMode, GcodeDialect, InfillFilamentMode,
-    MaxwellCouplingConfig, ObjectFilamentMode, OrderFieldMode, PointNormalHint, PrintSequenceMode,
-    PrinterNetworkProtocol, PurgeMode, SlicerConfig, SolidInfillPattern, SparseInfillPattern,
-    SupportStyle, SurfaceHintMode, ToolConfig, WallPrintOrder,
+    MaxwellCouplingConfig, ObjectFilamentMode, OrderFieldMode, PaFlowPoint, PointNormalHint,
+    PrintSequenceMode, PrinterNetworkProtocol, PurgeMode, SlicerConfig, SolidInfillPattern,
+    SparseInfillPattern, SupportStyle, SurfaceHintMode, ToolConfig, WallPrintOrder,
 };
 use crate::field_vis::{
     high_contrast_parameter_ramp, nozzle_sdf_reference_layer_height_mm, nozzle_sdf_signed_t,
@@ -8440,9 +8440,9 @@ fn render_filament_config_tab(
         let gc = &mut config.gcode;
         ui.horizontal(|ui| {
             gc_changed |= ui
-                .add(
-                    egui::Slider::new(&mut gc.pa_low_flow_s, 0.0..=0.25)
-                        .text("PA Low Flow k_low (s)"),
+                .checkbox(
+                    &mut gc.use_pa_flow_table,
+                    "Use Multi-Point PA Flow Table (Q → k)",
                 )
                 .changed();
             if ui
@@ -8455,37 +8455,112 @@ fn render_filament_config_tab(
                 calib_state.show_window = true;
                 calib_state.active_kind = CalibrationUtilityKind::PressureAdvance;
             }
-            param_help_button(ui, "gcode.pa_low_high_s");
+            param_help_button(ui, "gcode.pa_flow_table");
         });
-        ui.horizontal(|ui| {
-            gc_changed |= ui
-                .add(
-                    egui::Slider::new(&mut gc.pa_high_flow_s, 0.0..=0.25)
-                        .text("PA High Flow k_high (s)"),
-                )
-                .changed();
-            param_help_button(ui, "gcode.pa_low_high_s");
-        });
-        ui.horizontal_wrapped(|ui| {
-            ui.label("PA Ref Flows (mm³/s):");
-            gc_changed |= ui
-                .add(
-                    egui::DragValue::new(&mut gc.pa_ref_low_flow_mm3s)
-                        .speed(0.2)
-                        .range(0.2..=25.0)
-                        .prefix("Q_low: "),
-                )
-                .changed();
-            gc_changed |= ui
-                .add(
-                    egui::DragValue::new(&mut gc.pa_ref_high_flow_mm3s)
-                        .speed(0.5)
-                        .range(1.0..=80.0)
-                        .prefix("Q_high: "),
-                )
-                .changed();
-            param_help_button(ui, "gcode.pa_ref_flows_mm3s");
-        });
+        if gc.use_pa_flow_table {
+            if gc.pa_flow_table.len() < 2 {
+                let q_lo = gc.pa_ref_low_flow_mm3s.max(0.2);
+                let q_hi = gc.pa_ref_high_flow_mm3s.max(q_lo + 1.0);
+                gc.pa_flow_table = vec![
+                    PaFlowPoint::new(q_lo, gc.pa_low_flow_s),
+                    PaFlowPoint::new(
+                        0.5 * (q_lo + q_hi),
+                        0.5 * (gc.pa_low_flow_s + gc.pa_high_flow_s),
+                    ),
+                    PaFlowPoint::new(q_hi, gc.pa_high_flow_s),
+                ];
+                gc_changed = true;
+            }
+            ui.indent("pa_flow_table_editor", |ui| {
+                let mut remove_idx: Option<usize> = None;
+                let row_count = gc.pa_flow_table.len();
+                for (i, pt) in gc.pa_flow_table.iter_mut().enumerate() {
+                    ui.horizontal(|ui| {
+                        ui.label(format!("{}:", i + 1));
+                        gc_changed |= ui
+                            .add(
+                                egui::DragValue::new(&mut pt.flow_mm3s)
+                                    .speed(0.5)
+                                    .range(0.2..=120.0)
+                                    .prefix("Q ")
+                                    .suffix(" mm³/s"),
+                            )
+                            .changed();
+                        gc_changed |= ui
+                            .add(
+                                egui::DragValue::new(&mut pt.pa_s)
+                                    .speed(0.001)
+                                    .range(0.0..=0.5)
+                                    .prefix("k ")
+                                    .suffix(" s"),
+                            )
+                            .changed();
+                        if row_count > 2 && ui.small_button("×").clicked() {
+                            remove_idx = Some(i);
+                        }
+                    });
+                }
+                if let Some(rm) = remove_idx {
+                    gc.pa_flow_table.remove(rm);
+                    gc_changed = true;
+                }
+                ui.horizontal(|ui| {
+                    if gc.pa_flow_table.len() < 8 && ui.small_button("+ Add Point").clicked() {
+                        let last = gc
+                            .pa_flow_table
+                            .last()
+                            .copied()
+                            .unwrap_or(PaFlowPoint::new(14.0, gc.pa_high_flow_s));
+                        gc.pa_flow_table
+                            .push(PaFlowPoint::new((last.flow_mm3s + 6.0).min(120.0), last.pa_s));
+                        gc_changed = true;
+                    }
+                    if ui.small_button("Sort by Flow").clicked() {
+                        crate::config::sanitize_pa_flow_table(&mut gc.pa_flow_table);
+                        gc_changed = true;
+                    }
+                });
+            });
+        } else {
+            ui.horizontal(|ui| {
+                gc_changed |= ui
+                    .add(
+                        egui::Slider::new(&mut gc.pa_low_flow_s, 0.0..=0.25)
+                            .text("PA Low Flow k_low (s)"),
+                    )
+                    .changed();
+                param_help_button(ui, "gcode.pa_low_high_s");
+            });
+            ui.horizontal(|ui| {
+                gc_changed |= ui
+                    .add(
+                        egui::Slider::new(&mut gc.pa_high_flow_s, 0.0..=0.25)
+                            .text("PA High Flow k_high (s)"),
+                    )
+                    .changed();
+                param_help_button(ui, "gcode.pa_low_high_s");
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.label("PA Ref Flows (mm³/s):");
+                gc_changed |= ui
+                    .add(
+                        egui::DragValue::new(&mut gc.pa_ref_low_flow_mm3s)
+                            .speed(0.2)
+                            .range(0.2..=25.0)
+                            .prefix("Q_low: "),
+                    )
+                    .changed();
+                gc_changed |= ui
+                    .add(
+                        egui::DragValue::new(&mut gc.pa_ref_high_flow_mm3s)
+                            .speed(0.5)
+                            .range(1.0..=80.0)
+                            .prefix("Q_high: "),
+                    )
+                    .changed();
+                param_help_button(ui, "gcode.pa_ref_flows_mm3s");
+            });
+        }
 
         let mut low_flow_swell_mult = (1.0 / gc.swell_low.max(1.0)).clamp(0.50, 1.00);
         let mut high_flow_swell_mult = (1.0 / gc.swell_high.max(1.0)).clamp(0.50, 1.00);
@@ -12093,19 +12168,96 @@ fn render_calibration_utilities_window(
                         "Print 1-Layer Adhesion Ribbons Under Chevron Vertices & Apexes",
                     );
 
+                    let sel_tool_idx = calib_state
+                        .selected_tool_index
+                        .unwrap_or(config.active_tool_index)
+                        .min(config.tools.len().saturating_sub(1));
+                    let sel_nozzle = config
+                        .tools
+                        .get(sel_tool_idx)
+                        .map(|t| t.nozzle_diameter_mm)
+                        .unwrap_or(0.40);
+                    let h_layer = config.slicing.layer_height.target_mm.clamp(0.10, 0.30);
+                    let max_calib_spd = if config.gcode.use_stepper_dynamics {
+                        config.gcode.max_stepper_speed_mms.clamp(300.0, 500.0)
+                    } else {
+                        450.0
+                    };
+                    let base_em = config.gcode.extrusion_multiplier;
+
                     if calib_state.pa.mode == PaCalibrationMode::DualBandShearThinning {
-                        let cross_section = (config.slicing.outer_wall_width.target_mm
-                            * config.slicing.layer_height.target_mm)
-                            .max(0.04);
-                        let v_low =
-                            (config.gcode.pa_ref_low_flow_mm3s / cross_section).clamp(20.0, 300.0);
-                        let v_high =
-                            (config.gcode.pa_ref_high_flow_mm3s / cross_section).clamp(50.0, 350.0);
-                        ui.small(format!(
-                            "Dual-Band prints Left Bank at Q_low = {:.1} mm³/s ({v_low:.0} mm/s) for k_low and Right Bank at Q_high = {:.1} mm³/s ({v_high:.0} mm/s) for k_high.",
+                        let (w_lo, v_lo, q_lo) = compute_pa_bank_width_and_speed(
                             config.gcode.pa_ref_low_flow_mm3s,
+                            sel_nozzle,
+                            h_layer,
+                            base_em,
+                            max_calib_spd,
+                        );
+                        let (w_hi, v_hi, q_hi) = compute_pa_bank_width_and_speed(
                             config.gcode.pa_ref_high_flow_mm3s,
+                            sel_nozzle,
+                            h_layer,
+                            base_em,
+                            max_calib_spd,
+                        );
+                        ui.small(format!(
+                            "Dual-Band prints LOW Q = {q_lo:.1} mm³/s ({v_lo:.0} mm/s @ {w_lo:.2} mm) and HIGH Q = {q_hi:.1} mm³/s ({v_hi:.0} mm/s @ {w_hi:.2} mm).",
                         ));
+                    } else if calib_state.pa.mode == PaCalibrationMode::MultiBandTable {
+                        while calib_state.pa.winner_pa_table_s.len()
+                            < calib_state.pa.multi_band_flows_mm3s.len()
+                        {
+                            calib_state.pa.winner_pa_table_s.push(0.028);
+                        }
+                        calib_state
+                            .pa
+                            .winner_pa_table_s
+                            .truncate(calib_state.pa.multi_band_flows_mm3s.len());
+                        ui.small("Flow bands (2–4) printed symmetrically in one job:");
+                        let mut remove_band: Option<usize> = None;
+                        let band_count = calib_state.pa.multi_band_flows_mm3s.len();
+                        for i in 0..band_count {
+                            let q_t = calib_state.pa.multi_band_flows_mm3s[i];
+                            let (w_b, v_b, q_b) = compute_pa_bank_width_and_speed(
+                                q_t,
+                                sel_nozzle,
+                                h_layer,
+                                base_em,
+                                max_calib_spd,
+                            );
+                            ui.horizontal(|ui| {
+                                ui.add(
+                                    egui::DragValue::new(
+                                        &mut calib_state.pa.multi_band_flows_mm3s[i],
+                                    )
+                                    .speed(0.5)
+                                    .range(1.0..=80.0)
+                                    .prefix(format!("Band {} Q: ", i + 1))
+                                    .suffix(" mm³/s"),
+                                );
+                                ui.small(format!("→ {q_b:.1} mm³/s ({v_b:.0} mm/s @ {w_b:.2} mm)"));
+                                if band_count > 2 && ui.small_button("×").clicked() {
+                                    remove_band = Some(i);
+                                }
+                            });
+                        }
+                        if let Some(rm) = remove_band {
+                            calib_state.pa.multi_band_flows_mm3s.remove(rm);
+                            calib_state.pa.winner_pa_table_s.remove(rm);
+                        }
+                        if calib_state.pa.multi_band_flows_mm3s.len() < 4
+                            && ui.small_button("+ Add Band").clicked()
+                        {
+                            let next_q = calib_state
+                                .pa
+                                .multi_band_flows_mm3s
+                                .last()
+                                .copied()
+                                .unwrap_or(20.0)
+                                + 8.0;
+                            calib_state.pa.multi_band_flows_mm3s.push(next_q.min(80.0));
+                            calib_state.pa.winner_pa_table_s.push(0.028);
+                        }
                     }
 
                     ui.add_space(6.0);
@@ -12115,45 +12267,123 @@ fn render_calibration_utilities_window(
                             ui.label(
                                 egui::RichText::new("Apply Calibrated Pressure Advance").strong(),
                             );
-                            ui.horizontal(|ui| {
-                                ui.add(
-                                    egui::DragValue::new(&mut calib_state.pa.winner_pa_low_s)
-                                        .speed(0.001)
-                                        .range(0.0..=0.50)
-                                        .prefix("Best k_low: ")
-                                        .suffix(" s"),
-                                );
-                                ui.add(
-                                    egui::DragValue::new(&mut calib_state.pa.winner_pa_high_s)
-                                        .speed(0.001)
-                                        .range(0.0..=0.50)
-                                        .prefix("Best k_high: ")
-                                        .suffix(" s"),
-                                );
-                                if ui.button("Apply Dual-Band PA").clicked() {
-                                    config.gcode.pa_low_flow_s = calib_state.pa.winner_pa_low_s;
-                                    config.gcode.pa_high_flow_s = calib_state.pa.winner_pa_high_s;
-                                    config.gcode.enable_dynamic_pa = true;
-                                    config_modified = true;
-                                    plate.status_message = format!(
-                                        "Applied calibrated PA: k_low = {:.4} s, k_high = {:.4} s.",
-                                        config.gcode.pa_low_flow_s, config.gcode.pa_high_flow_s
-                                    );
+                            if calib_state.pa.mode == PaCalibrationMode::MultiBandTable {
+                                ui.horizontal_wrapped(|ui| {
+                                    for i in 0..calib_state.pa.multi_band_flows_mm3s.len() {
+                                        let q = calib_state.pa.multi_band_flows_mm3s[i];
+                                        ui.add(
+                                            egui::DragValue::new(
+                                                &mut calib_state.pa.winner_pa_table_s[i],
+                                            )
+                                            .speed(0.001)
+                                            .range(0.0..=0.50)
+                                            .prefix(format!("k @ {q:.1}: "))
+                                            .suffix(" s"),
+                                        );
+                                    }
+                                });
+                                if ui.button("Apply Multi-Point PA Table").clicked() {
+                                    let mut pts: Vec<PaFlowPoint> = calib_state
+                                        .pa
+                                        .multi_band_flows_mm3s
+                                        .iter()
+                                        .copied()
+                                        .zip(calib_state.pa.winner_pa_table_s.iter().copied())
+                                        .map(|(q, k)| PaFlowPoint::new(q, k))
+                                        .collect();
+                                    crate::config::sanitize_pa_flow_table(&mut pts);
+                                    if pts.len() >= 2 {
+                                        let first = pts[0];
+                                        let last = *pts.last().unwrap();
+                                        if let Some(tool) = config.tools.get_mut(sel_tool_idx) {
+                                            tool.use_pa_flow_table = true;
+                                            tool.pa_flow_table = pts.clone();
+                                            tool.pa_low_flow_s = first.pa_s;
+                                            tool.pa_high_flow_s = last.pa_s;
+                                        }
+                                        if sel_tool_idx == config.active_tool_index {
+                                            config.gcode.use_pa_flow_table = true;
+                                            config.gcode.pa_flow_table = pts.clone();
+                                            config.gcode.pa_low_flow_s = first.pa_s;
+                                            config.gcode.pa_high_flow_s = last.pa_s;
+                                            config.gcode.pa_ref_low_flow_mm3s = first.flow_mm3s;
+                                            config.gcode.pa_ref_high_flow_mm3s = last.flow_mm3s;
+                                        }
+                                        config.gcode.enable_dynamic_pa = true;
+                                        config_modified = true;
+                                        plate.status_message = format!(
+                                            "Applied {}-point PA flow table to T{}.",
+                                            pts.len(),
+                                            config
+                                                .tools
+                                                .get(sel_tool_idx)
+                                                .map(|t| t.id)
+                                                .unwrap_or(0)
+                                        );
+                                    }
                                 }
-                                if ui
-                                    .button("Apply as Single PA")
-                                    .on_hover_text("Set both k_low and k_high to Best k_low")
-                                    .clicked()
-                                {
-                                    config.gcode.pa_low_flow_s = calib_state.pa.winner_pa_low_s;
-                                    config.gcode.pa_high_flow_s = calib_state.pa.winner_pa_low_s;
-                                    config_modified = true;
-                                    plate.status_message = format!(
-                                        "Applied single-value PA = {:.4} s to both k_low and k_high.",
-                                        config.gcode.pa_low_flow_s
+                            } else {
+                                ui.horizontal(|ui| {
+                                    ui.add(
+                                        egui::DragValue::new(&mut calib_state.pa.winner_pa_low_s)
+                                            .speed(0.001)
+                                            .range(0.0..=0.50)
+                                            .prefix("Best k_low: ")
+                                            .suffix(" s"),
                                     );
-                                }
-                            });
+                                    ui.add(
+                                        egui::DragValue::new(&mut calib_state.pa.winner_pa_high_s)
+                                            .speed(0.001)
+                                            .range(0.0..=0.50)
+                                            .prefix("Best k_high: ")
+                                            .suffix(" s"),
+                                    );
+                                    if ui.button("Apply Dual-Band PA").clicked() {
+                                        if let Some(tool) = config.tools.get_mut(sel_tool_idx) {
+                                            tool.use_pa_flow_table = false;
+                                            tool.pa_low_flow_s = calib_state.pa.winner_pa_low_s;
+                                            tool.pa_high_flow_s = calib_state.pa.winner_pa_high_s;
+                                        }
+                                        if sel_tool_idx == config.active_tool_index {
+                                            config.gcode.use_pa_flow_table = false;
+                                            config.gcode.pa_low_flow_s =
+                                                calib_state.pa.winner_pa_low_s;
+                                            config.gcode.pa_high_flow_s =
+                                                calib_state.pa.winner_pa_high_s;
+                                        }
+                                        config.gcode.enable_dynamic_pa = true;
+                                        config_modified = true;
+                                        plate.status_message = format!(
+                                            "Applied calibrated PA: k_low = {:.4} s, k_high = {:.4} s.",
+                                            calib_state.pa.winner_pa_low_s,
+                                            calib_state.pa.winner_pa_high_s
+                                        );
+                                    }
+                                    if ui
+                                        .button("Apply as Single PA")
+                                        .on_hover_text("Set both k_low and k_high to Best k_low")
+                                        .clicked()
+                                    {
+                                        if let Some(tool) = config.tools.get_mut(sel_tool_idx) {
+                                            tool.use_pa_flow_table = false;
+                                            tool.pa_low_flow_s = calib_state.pa.winner_pa_low_s;
+                                            tool.pa_high_flow_s = calib_state.pa.winner_pa_low_s;
+                                        }
+                                        if sel_tool_idx == config.active_tool_index {
+                                            config.gcode.use_pa_flow_table = false;
+                                            config.gcode.pa_low_flow_s =
+                                                calib_state.pa.winner_pa_low_s;
+                                            config.gcode.pa_high_flow_s =
+                                                calib_state.pa.winner_pa_low_s;
+                                        }
+                                        config_modified = true;
+                                        plate.status_message = format!(
+                                            "Applied single-value PA = {:.4} s to both k_low and k_high.",
+                                            calib_state.pa.winner_pa_low_s
+                                        );
+                                    }
+                                });
+                            }
                         });
                 }
 
@@ -12423,6 +12653,7 @@ fn render_calibration_utilities_window(
                     CalibrationUtilityKind::PressureAdvance => {
                         let mode_tag = match calib_state.pa.mode {
                             PaCalibrationMode::DualBandShearThinning => "pa_dualband",
+                            PaCalibrationMode::MultiBandTable => "pa_multiband",
                             PaCalibrationMode::SingleBand => "pa_singleband",
                         };
                         (

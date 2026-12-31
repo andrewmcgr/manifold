@@ -461,19 +461,20 @@ struct WorkingChain {
 }
 
 /// Non-Newtonian rheology & viscoelastic die-swell helper corresponding to `FluidDynamicsEngine`.
-#[derive(Clone, Copy, Debug)]
-struct FluidDynamicsModel {
+#[derive(Clone, Debug)]
+pub(crate) struct FluidDynamicsModel {
     pa_zero: f32,
     pa_alpha: f32,
     pa_max: f32,
     q_low: f32,
+    pa_table: Vec<(f32, f32)>,
     swell_k: f32,
     swell_m: f32,
     delta_t: f32,
 }
 
 impl FluidDynamicsModel {
-    fn from_config(cfg: &GcodeProcessConfig, tool_temp_c: f32) -> Self {
+    pub(crate) fn from_config(cfg: &GcodeProcessConfig, tool_temp_c: f32) -> Self {
         let f_frac = (cfg.fan_speed_percent / 100.0).clamp(0.0, 1.0);
         // Forced-convection tip temperature drop
         let t_eff = tool_temp_c - 3.5 * f_frac.powf(0.6);
@@ -485,9 +486,23 @@ impl FluidDynamicsModel {
         let pa_high = cfg.pa_high_flow_s.max(1.0e-4);
 
         let ln_q_span = (q_high / q_low).ln().max(1.0e-4);
-        let pa_alpha = (-(pa_high / pa_low).ln() / ln_q_span).clamp(0.0, 1.0);
+        let pa_alpha = (-(pa_high / pa_low).ln() / ln_q_span).clamp(-1.0, 1.0);
         let pa_zero = pa_low / q_low.powf(-pa_alpha);
-        let pa_max = 1.5 * pa_low.max(pa_high);
+        let mut pa_max = 1.5 * pa_low.max(pa_high);
+
+        let pa_table: Vec<(f32, f32)> = if cfg.use_pa_flow_table && cfg.pa_flow_table.len() >= 2 {
+            let mut pts = cfg.pa_flow_table.clone();
+            crate::config::sanitize_pa_flow_table(&mut pts);
+            if pts.len() >= 2 {
+                let max_k = pts.iter().map(|p| p.pa_s).fold(0.0_f32, f32::max);
+                pa_max = pa_max.max(1.5 * max_k);
+                pts.into_iter().map(|p| (p.flow_mm3s, p.pa_s)).collect()
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
 
         let b_low = (cfg.swell_low - 1.0).max(1.0e-4);
         let b_high = (cfg.swell_high - 1.0).max(b_low);
@@ -499,6 +514,7 @@ impl FluidDynamicsModel {
             pa_alpha,
             pa_max,
             q_low,
+            pa_table,
             swell_k,
             swell_m,
             delta_t,
@@ -519,13 +535,34 @@ impl FluidDynamicsModel {
         1.0 / self.die_swell_ratio(q_mm3s)
     }
 
-    /// Two-point power-law shear-thinning Pressure Advance $C_{\text{PA}}(Q, F)$ (seconds).
-    fn pressure_advance_s(&self, q_mm3s: f32, enabled: bool, fallback_pa_s: f32) -> f32 {
+    /// Two-point power-law shear-thinning Pressure Advance $C_{\text{PA}}(Q, F)$ (seconds),
+    /// or piecewise-linear interpolation over `pa_table` when enabled with `>= 2` knots.
+    pub(crate) fn pressure_advance_s(&self, q_mm3s: f32, enabled: bool, fallback_pa_s: f32) -> f32 {
         if !enabled {
             return fallback_pa_s.max(0.0);
         }
-        let q_eff = q_mm3s.max(self.q_low);
         let temp_factor = (-0.02 * self.delta_t).exp();
+        if self.pa_table.len() >= 2 {
+            let base_pa = if q_mm3s <= self.pa_table[0].0 {
+                self.pa_table[0].1
+            } else if q_mm3s >= self.pa_table[self.pa_table.len() - 1].0 {
+                self.pa_table[self.pa_table.len() - 1].1
+            } else {
+                let mut val = self.pa_table[0].1;
+                for w in self.pa_table.windows(2) {
+                    let (q0, k0) = w[0];
+                    let (q1, k1) = w[1];
+                    if q_mm3s <= q1 {
+                        let t = ((q_mm3s - q0) / (q1 - q0).max(1.0e-5)).clamp(0.0, 1.0);
+                        val = k0 + (k1 - k0) * t;
+                        break;
+                    }
+                }
+                val
+            };
+            return (base_pa * temp_factor).clamp(0.0, self.pa_max);
+        }
+        let q_eff = q_mm3s.max(self.q_low);
         (self.pa_zero * q_eff.powf(-self.pa_alpha) * temp_factor).clamp(0.0, self.pa_max)
     }
 
@@ -11665,6 +11702,7 @@ mod tests {
             pa_alpha: 0.0,
             pa_max: 0.08,
             q_low: 2.0,
+            pa_table: Vec::new(),
             swell_k: 0.0,
             swell_m: 1.0,
             delta_t: 0.0,
@@ -13131,5 +13169,75 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn test_fluid_dynamics_pa_supports_both_falling_and_rising_flow_curves() {
+        let mut cfg = GcodeProcessConfig::default();
+        cfg.fan_speed_percent = 0.0; // delta_t == 0 so endpoints are exact
+        cfg.pa_ref_low_flow_mm3s = 4.0;
+        cfg.pa_ref_high_flow_mm3s = 16.0;
+
+        // 1. Falling shear-thinning curve (k_low > k_high)
+        cfg.pa_low_flow_s = 0.042;
+        cfg.pa_high_flow_s = 0.024;
+        let falling = FluidDynamicsModel::from_config(&cfg, 215.0);
+        let f_lo = falling.pressure_advance_s(4.0, true, cfg.pa_low_flow_s);
+        let f_mid = falling.pressure_advance_s(8.0, true, cfg.pa_low_flow_s);
+        let f_hi = falling.pressure_advance_s(16.0, true, cfg.pa_low_flow_s);
+        assert!((f_lo - 0.042).abs() < 1.0e-4, "f_lo={f_lo}");
+        assert!((f_hi - 0.024).abs() < 1.0e-4, "f_hi={f_hi}");
+        assert!(f_lo > f_mid && f_mid > f_hi, "falling: {f_lo} > {f_mid} > {f_hi}");
+
+        // 2. Rising curve (k_high > k_low, e.g. melt-core cooling at high flow)
+        cfg.pa_low_flow_s = 0.020;
+        cfg.pa_high_flow_s = 0.040;
+        let rising = FluidDynamicsModel::from_config(&cfg, 215.0);
+        let r_lo = rising.pressure_advance_s(4.0, true, cfg.pa_low_flow_s);
+        let r_mid = rising.pressure_advance_s(8.0, true, cfg.pa_low_flow_s);
+        let r_hi = rising.pressure_advance_s(16.0, true, cfg.pa_low_flow_s);
+        let r_ext = rising.pressure_advance_s(64.0, true, cfg.pa_low_flow_s);
+        assert!((r_lo - 0.020).abs() < 1.0e-4, "r_lo={r_lo}");
+        assert!((r_hi - 0.040).abs() < 1.0e-4, "r_hi={r_hi}");
+        assert!(r_lo < r_mid && r_mid < r_hi, "rising: {r_lo} < {r_mid} < {r_hi}");
+        assert!(
+            r_ext <= 1.5 * 0.040 + 1.0e-5,
+            "rising extrapolation must clamp at pa_max: r_ext={r_ext}"
+        );
+
+        // 3. Flat curve (k_low == k_high)
+        cfg.pa_low_flow_s = 0.028;
+        cfg.pa_high_flow_s = 0.028;
+        let flat = FluidDynamicsModel::from_config(&cfg, 215.0);
+        assert!((flat.pressure_advance_s(4.0, true, 0.028) - 0.028).abs() < 1.0e-4);
+        assert!((flat.pressure_advance_s(10.0, true, 0.028) - 0.028).abs() < 1.0e-4);
+        assert!((flat.pressure_advance_s(25.0, true, 0.028) - 0.028).abs() < 1.0e-4);
+    }
+
+    #[test]
+    fn test_fluid_dynamics_multi_point_pa_table_supports_u_shaped_curve() {
+        use crate::config::PaFlowPoint;
+        let mut cfg = GcodeProcessConfig::default();
+        cfg.fan_speed_percent = 0.0; // delta_t == 0
+        cfg.use_pa_flow_table = true;
+        // Deliberately unsorted U-shaped ("bathtub") curve: 4 -> 0.040, 14 -> 0.022, 28 -> 0.034
+        cfg.pa_flow_table = vec![
+            PaFlowPoint::new(28.0, 0.034),
+            PaFlowPoint::new(4.0, 0.040),
+            PaFlowPoint::new(14.0, 0.022),
+        ];
+        let model = FluidDynamicsModel::from_config(&cfg, 215.0);
+        // Clamping below first and above last knot
+        assert!((model.pressure_advance_s(1.0, true, 0.05) - 0.040).abs() < 1.0e-4);
+        assert!((model.pressure_advance_s(40.0, true, 0.05) - 0.034).abs() < 1.0e-4);
+        // Exact knots
+        assert!((model.pressure_advance_s(4.0, true, 0.05) - 0.040).abs() < 1.0e-4);
+        assert!((model.pressure_advance_s(14.0, true, 0.05) - 0.022).abs() < 1.0e-4);
+        assert!((model.pressure_advance_s(28.0, true, 0.05) - 0.034).abs() < 1.0e-4);
+        // Linear midpoints
+        assert!((model.pressure_advance_s(9.0, true, 0.05) - 0.031).abs() < 1.0e-4);
+        assert!((model.pressure_advance_s(21.0, true, 0.05) - 0.028).abs() < 1.0e-4);
+        // Disabled dynamic PA returns fallback
+        assert!((model.pressure_advance_s(14.0, false, 0.05) - 0.05).abs() < 1.0e-4);
     }
 }

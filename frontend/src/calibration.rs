@@ -1,12 +1,12 @@
 use bevy::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use crate::config::{GcodeDialect, NozzleFrame, SlicerConfig};
+use crate::config::{GcodeDialect, GcodeProcessConfig, NozzleFrame, SlicerConfig};
 use crate::gcode::{
     compute_exclude_object_polygon_2d, expand_gcode_template, format_accel_limit_cmd,
     format_exclude_object_define, format_moonraker_estimated_time, format_pressure_advance_cmd,
-    render_toolpath_preview_thumbnails, sanitize_exclude_object_name, PlannedGcodeResult,
-    PlannedLayerGcode, PlannedMoveKind, PlannedSegment,
+    render_toolpath_preview_thumbnails, sanitize_exclude_object_name, FluidDynamicsModel,
+    PlannedGcodeResult, PlannedLayerGcode, PlannedMoveKind, PlannedSegment,
 };
 
 /// Top-level calibration utility category.
@@ -92,19 +92,35 @@ pub enum PaCalibrationMode {
     /// Bank A at `pa_ref_low_flow_mm3s` (for `pa_low_flow_s`) and Bank B at `pa_ref_high_flow_mm3s` (for `pa_high_flow_s`).
     #[default]
     DualBandShearThinning,
+    /// Multi-Band Flow Table Mode: Prints 2–4 Ellis chevron banks at user-configured volumetric flow
+    /// targets so non-monotonic / U-shaped `Q -> k` curves can be captured in one job.
+    MultiBandTable,
     /// Classic Single-Band Mode: Prints one Ellis chevron bank at user-configured `fast_speed_mms`.
     SingleBand,
 }
 
 impl PaCalibrationMode {
-    pub const ALL: [Self; 2] = [Self::DualBandShearThinning, Self::SingleBand];
+    pub const ALL: [Self; 3] = [
+        Self::DualBandShearThinning,
+        Self::MultiBandTable,
+        Self::SingleBand,
+    ];
 
     pub const fn label(self) -> &'static str {
         match self {
             Self::DualBandShearThinning => "Dual-Band Shear-Thinning (k_low @ Q_low + k_high @ Q_high)",
+            Self::MultiBandTable => "Multi-Band Flow Table (3–4 Flows)",
             Self::SingleBand => "Single-Band Classic Ellis Pattern",
         }
     }
+}
+
+fn default_pa_multi_band_flows() -> Vec<f32> {
+    vec![4.0, 14.0, 26.0]
+}
+
+fn default_pa_multi_band_winners() -> Vec<f32> {
+    vec![0.036, 0.026, 0.028]
 }
 
 /// Pass selection for Transient Melt-Zone Pressure Compensation calibration.
@@ -242,6 +258,12 @@ pub struct PaCalibrationSpec {
     pub winner_pa_low_s: f32,
     /// Selected winning `pa_high_flow_s` in the UI calculator.
     pub winner_pa_high_s: f32,
+    /// Volumetric flow targets (mm³/s) printed in `MultiBandTable` mode (2..=4 bands).
+    #[serde(default = "default_pa_multi_band_flows")]
+    pub multi_band_flows_mm3s: Vec<f32>,
+    /// Selected winning `k` (s) per band in `MultiBandTable` mode.
+    #[serde(default = "default_pa_multi_band_winners")]
+    pub winner_pa_table_s: Vec<f32>,
 }
 
 impl Default for PaCalibrationSpec {
@@ -259,8 +281,50 @@ impl Default for PaCalibrationSpec {
             include_adhesion_ribbons: false,
             winner_pa_low_s: 0.040,
             winner_pa_high_s: 0.024,
+            multi_band_flows_mm3s: default_pa_multi_band_flows(),
+            winner_pa_table_s: default_pa_multi_band_winners(),
         }
     }
+}
+
+/// Computes `(line_width_mm, speed_mms, actual_q_mm3s)` for a PA calibration chevron bank
+/// targeting volumetric flow `q_target_mm3s`. Smoothly widens the extrusion bead above 300 mm/s
+/// (up to `1.75 × nozzle_diam_mm`) so high-flow banks remain reachable on real motion systems.
+pub fn compute_pa_bank_width_and_speed(
+    q_target_mm3s: f32,
+    d_noz: f32,
+    h_layer: f32,
+    base_em: f32,
+    max_speed_mms: f32,
+) -> (f32, f32, f32) {
+    let q_t = q_target_mm3s.clamp(0.5, 100.0);
+    let h = h_layer.max(0.05);
+    let em = base_em.max(0.1);
+    let max_v = max_speed_mms.clamp(300.0, 500.0);
+    let area_for_w = |w: f32| -> f32 {
+        let w_eff = w.max(h);
+        h * (w_eff - h) + std::f32::consts::FRAC_PI_4 * h * h
+    };
+
+    let w_base = if q_t <= 8.0 {
+        (d_noz * 1.12).max(0.42)
+    } else {
+        (d_noz * 1.40).max(0.54)
+    };
+    let w_max = (d_noz * 1.75).max(0.68).max(w_base);
+    let mut w = w_base;
+    let mut v = q_t / (area_for_w(w) * em).max(0.02);
+    if v > 300.0 {
+        // Solve for bead width yielding 300 mm/s, clamped to w_max.
+        let target_area = q_t / (300.0 * em);
+        let w_needed =
+            (target_area - std::f32::consts::FRAC_PI_4 * h * h) / h + h;
+        w = w_needed.clamp(w_base, w_max);
+        v = q_t / (area_for_w(w) * em).max(0.02);
+    }
+    v = v.clamp(35.0, max_v);
+    let actual_q = area_for_w(w) * v * em;
+    (w, v, actual_q)
 }
 
 /// Parameters for Constant-Speed Flow-Step Transient Melt-Zone Pressure calibration.
@@ -360,6 +424,8 @@ struct CalibrationBasis {
     nozzle_diam_mm: f32,
     nozzle_temp_c: f32,
     filament_area_mm2: f32,
+    effective_gcfg: GcodeProcessConfig,
+    fluid: FluidDynamicsModel,
 }
 
 impl CalibrationBasis {
@@ -385,7 +451,12 @@ impl CalibrationBasis {
         let nozzle_temp_c = selected_tool
             .map(|t| t.temperature_celsius)
             .unwrap_or(215.0);
-        let d_fil = config.gcode.filament_diameter_mm.clamp(1.0, 3.5);
+        let mut effective_gcfg = selected_tool
+            .map(|t| t.effective_gcode_config(&config.gcode))
+            .unwrap_or_else(|| config.gcode.clone());
+        effective_gcfg.sanitize();
+        let fluid = FluidDynamicsModel::from_config(&effective_gcfg, nozzle_temp_c);
+        let d_fil = effective_gcfg.filament_diameter_mm.clamp(1.0, 3.5);
         let filament_area_mm2 = std::f32::consts::FRAC_PI_4 * d_fil * d_fil;
 
         Self {
@@ -397,7 +468,18 @@ impl CalibrationBasis {
             nozzle_diam_mm,
             nozzle_temp_c,
             filament_area_mm2,
+            effective_gcfg,
+            fluid,
         }
+    }
+
+    #[inline]
+    fn pa_for_flow(&self, q_mm3s: f32) -> f32 {
+        self.fluid.pressure_advance_s(
+            q_mm3s,
+            self.effective_gcfg.enable_dynamic_pa,
+            self.effective_gcfg.pa_low_flow_s,
+        )
     }
 
     #[inline]
@@ -607,7 +689,7 @@ impl<'a> LayerSegmentBuilder<'a> {
 
     fn travel_to(&mut self, target_u: f32, target_v: f32, target_h: f32, force_zhop: bool) {
         let target_bed = self.basis.to_bed(target_u, target_v, target_h);
-        let Some(prev_bed) = self.curr_pos_bed else {
+        let Some(mut prev_bed) = self.curr_pos_bed else {
             self.curr_pos_bed = Some(target_bed);
             return;
         };
@@ -615,7 +697,7 @@ impl<'a> LayerSegmentBuilder<'a> {
         if dist <= 1.0e-3 {
             return;
         }
-        let gcfg = &self.config.gcode;
+        let gcfg = &self.basis.effective_gcfg;
         let needs_retract = dist > gcfg.min_travel_for_retract_mm || force_zhop;
         let use_zhop = gcfg.z_hop_mm > 1.0e-3 && (force_zhop || dist > 3.5);
         let retract_mm = if needs_retract {
@@ -631,6 +713,59 @@ impl<'a> LayerSegmentBuilder<'a> {
             self.config.machine.c_zero_offset_deg,
             90.0,
         );
+        if needs_retract && gcfg.wipe_length_mm > 1.0e-3 {
+            if let Some(last) = self.segments.last() {
+                if last.kind.is_extruding() && last.delta_e_mm > 1.0e-6 {
+                    let back_vec = last.p0_bed - last.p1_bed;
+                    let back_len = back_vec.length();
+                    if back_len > 1.0e-4 {
+                        let wipe_len = gcfg.wipe_length_mm.min(0.85 * back_len).min(1.5);
+                        let p_wipe = prev_bed + (back_vec / back_len) * wipe_len;
+                        let wipe_spd = (gcfg.travel_speed_mms * 0.5).max(1.0);
+                        self.segments.push(PlannedSegment {
+                            p0_local: prev_bed - self.basis.scene_to_gcode_offset,
+                            p1_local: p_wipe - self.basis.scene_to_gcode_offset,
+                            p0_bed: prev_bed,
+                            p1_bed: p_wipe,
+                            nozzle_local_0: z_axis,
+                            nozzle_local_1: z_axis,
+                            nozzle_bed_0: z_axis,
+                            nozzle_bed_1: z_axis,
+                            b0_deg: b_deg,
+                            c0_deg: c_deg,
+                            b1_deg: b_deg,
+                            c1_deg: c_deg,
+                            kind: PlannedMoveKind::Wipe,
+                            tool_id: self.basis.tool_id,
+                            filament_slot: 0,
+                            wall_index: 0,
+                            width_mm: self.basis.nozzle_diam_mm * 0.35,
+                            height_mm: 0.15,
+                            length_mm: wipe_len,
+                            nominal_speed_mms: wipe_spd,
+                            entry_speed_mms: 0.0,
+                            cruise_speed_mms: wipe_spd,
+                            exit_speed_mms: 0.0,
+                            accel_mms2: gcfg.travel_accel_mms2,
+                            duration_s: (wipe_len / wipe_spd).max(1.0e-4),
+                            delta_e_mm: 0.0,
+                            volumetric_flow_mm3s: 0.0,
+                            extrusion_multiplier: 0.0,
+                            pressure_advance_s: 0.0,
+                            melt_pressure_mm3s: 0.0,
+                            retract_before_mm: 0.0,
+                            unretract_after_mm: 0.0,
+                            tool_iso_angle_deg: 0.0,
+                            uses_surface_normal: false,
+                            sdf_mm_0: 0.0,
+                            sdf_mm: 0.0,
+                            sdf_mm_1: 0.0,
+                        });
+                        prev_bed = p_wipe;
+                    }
+                }
+            }
+        }
         if use_zhop {
             let hop = gcfg.z_hop_mm;
             let p_lift = prev_bed + z_axis * hop;
@@ -1087,8 +1222,7 @@ fn finalize_calibration_gcode_result(
     config: &SlicerConfig,
     force_emit_pa_every_change: bool,
 ) -> PlannedGcodeResult {
-    let mut gcfg = config.gcode.clone();
-    gcfg.sanitize();
+    let gcfg = basis.effective_gcfg.clone();
 
     let mut bbox_min = Vec3::splat(f32::MAX);
     let mut bbox_max = Vec3::splat(f32::MIN);
@@ -1237,6 +1371,8 @@ fn finalize_calibration_gcode_result(
     let mut last_emitted_kind: Option<PlannedMoveKind> = None;
     let mut active_retract_mm = 0.0f32;
     let mut e_rounding_residual_mm = 0.0f64;
+    let mut last_bed_pos: Option<Vec3> = None;
+    let mut last_rot: (f32, f32) = (0.0, 0.0);
 
     for (layer_ord, layer) in planned_layers.iter().enumerate() {
         if layer.segments.is_empty() {
@@ -1447,6 +1583,8 @@ fn finalize_calibration_gcode_result(
                 }
                 emitted_feed_mm_min = feed_mm_min;
             }
+            last_bed_pos = Some(seg.p1_bed);
+            last_rot = (seg.b1_deg, seg.c1_deg);
             last_emitted_kind = Some(seg.kind);
         }
 
@@ -1470,6 +1608,32 @@ fn finalize_calibration_gcode_result(
                 }
             }
         }
+    }
+
+    if active_retract_mm <= 1.0e-4 && gcfg.retract_length_mm > 1.0e-4 {
+        let r_len = gcfg.retract_length_mm;
+        let r_feed = (gcfg.retract_speed_mms * 60.0).max(60.0);
+        gcode.push_str(&format!(
+            "G1 E-{r_len:.6} F{r_feed:.1} ; End-of-calibration retract\n"
+        ));
+        retract_count += 1;
+        total_time_s += r_len / gcfg.retract_speed_mms.max(1.0);
+    }
+    if let Some(last_pos) = last_bed_pos {
+        let p_lift = last_pos + basis.frame.nozzle_axis * 2.0;
+        let lift_feed = (gcfg.z_hop_speed_mms * 60.0).max(60.0);
+        if is_five_axis {
+            gcode.push_str(&format!(
+                "G0 X{:.4} Y{:.4} Z{:.4} {}{:.3} {}{:.3} F{:.1} ; End-of-calibration clearance lift\n",
+                p_lift.x, p_lift.y, p_lift.z, rot_axis_1, last_rot.0, rot_axis_2, last_rot.1, lift_feed
+            ));
+        } else {
+            gcode.push_str(&format!(
+                "G0 X{:.4} Y{:.4} Z{:.4} F{:.1} ; End-of-calibration clearance lift\n",
+                p_lift.x, p_lift.y, p_lift.z, lift_feed
+            ));
+        }
+        total_time_s += 2.0 / gcfg.z_hop_speed_mms.max(1.0);
     }
 
     let end_expanded = expand_gcode_template(
@@ -1621,10 +1785,22 @@ pub fn generate_em_calibration_gcode(
     config: &SlicerConfig,
 ) -> PlannedGcodeResult {
     let basis = CalibrationBasis::from_config_with_tool(config, spec.tool_index);
+    let gcfg = &basis.effective_gcfg;
     let d_noz = basis.nozzle_diam_mm;
     let h_first = config.slicing.layer_height.first_layer_mm.clamp(0.12, 0.35);
     let h_layer = config.slicing.layer_height.target_mm.clamp(0.08, 0.32);
     let line_w = config.slicing.solid_infill_width.target_mm.max(d_noz);
+
+    let pa_for_bead = |w: f32, h: f32, spd: f32, mult: f32, first: bool| -> f32 {
+        let w_eff = w.max(h);
+        let a_bead = if first {
+            w_eff * h
+        } else {
+            h * (w_eff - h) + std::f32::consts::FRAC_PI_4 * h * h
+        };
+        let q = (a_bead * spd * mult).max(0.0);
+        basis.pa_for_flow(q)
+    };
 
     let mut coupons: Vec<EmCouponEntry> = Vec::new();
     let base_em = spec.base_extrusion_multiplier.clamp(0.4, 1.8);
@@ -1635,11 +1811,11 @@ pub fn generate_em_calibration_gcode(
             let lo = spec.start_delta_pct.min(spec.end_delta_pct);
             let hi = spec.start_delta_pct.max(spec.end_delta_pct);
             let count = (((hi - lo) / step).round() as usize).clamp(1, 20);
-            let top_spd = config.gcode.solid_infill_speed_mms.clamp(35.0, 140.0);
+            let top_spd = gcfg.solid_infill_speed_mms.clamp(35.0, 140.0);
             let swell_factor = if spec.isolate_die_swell_in_em_passes {
                 1.0
             } else {
-                1.0 / config.gcode.swell_low.max(1.0)
+                1.0 / gcfg.swell_low.max(1.0)
             };
             for i in 0..=count {
                 let pct = (lo + (i as f32) * step).clamp(lo, hi);
@@ -1670,7 +1846,7 @@ pub fn generate_em_calibration_gcode(
             let w_eff = line_w.max(h_layer);
             let a_bead =
                 h_layer * (w_eff - h_layer) + std::f32::consts::FRAC_PI_4 * h_layer * h_layer;
-            let q_high = config.gcode.pa_ref_high_flow_mm3s.max(8.0);
+            let q_high = gcfg.pa_ref_high_flow_mm3s.max(8.0);
             let high_flow_spd = (q_high / a_bead.max(0.02)).clamp(80.0, 320.0);
             for i in 0..=count {
                 let swell_hi = (lo + (i as f32) * step).clamp(lo, hi);
@@ -1708,19 +1884,20 @@ pub fn generate_em_calibration_gcode(
     let origin_v = -0.5 * grid_d;
 
     let num_buffer_layers = 2u32;
+    let num_cap_layers = 1u32;
     let num_top_layers = spec.top_test_layers.clamp(3, 8);
-    // Layer 0 = base, Layers 1..=2 = buffer, Layers 3..=3+top-1 = monotonic top test, Final Layer = embossed tab label
-    let total_layers = 1 + num_buffer_layers + num_top_layers + 1;
+    // Layer 0 = base, Layers 1..=2 = sparse buffer, Layer 3 = solid cap, Layers 4..=4+top-1 = monotonic top test, Final Layer = embossed tab label
+    let total_layers = 1 + num_buffer_layers + num_cap_layers + num_top_layers + 1;
 
-    let pa_base = config.gcode.pa_low_flow_s;
     let mut planned_layers = Vec::with_capacity(total_layers as usize);
     let mut prev_layer_end_bed: Option<Vec3> = None;
 
     for layer_idx in 0..total_layers {
         let is_first = layer_idx == 0;
         let is_buffer = layer_idx >= 1 && layer_idx <= num_buffer_layers;
+        let is_cap = layer_idx == 1 + num_buffer_layers;
         let is_label_layer = layer_idx + 1 == total_layers;
-        let is_top_test = !is_first && !is_buffer && !is_label_layer;
+        let is_top_test = !is_first && !is_buffer && !is_cap && !is_label_layer;
 
         let z_h = if is_first {
             h_first
@@ -1761,16 +1938,19 @@ pub fn generate_em_calibration_gcode(
                     label_h,
                     0.45,
                 );
+                let label_spd = gcfg.first_layer_speed_mms.min(40.0);
+                let label_w_mm = d_noz * 0.95;
+                let label_pa = pa_for_bead(label_w_mm, cur_h, label_spd, base_em, false);
                 for stroke in &strokes {
                     builder.add_polyline_2d(
                         stroke,
                         z_h,
-                        d_noz * 0.95,
+                        label_w_mm,
                         cur_h,
-                        config.gcode.first_layer_speed_mms.min(40.0),
-                        config.gcode.outer_wall_accel_mms2,
+                        label_spd,
+                        gcfg.outer_wall_accel_mms2,
                         base_em,
-                        pa_base,
+                        label_pa,
                         PlannedMoveKind::OuterWall,
                         0,
                         false,
@@ -1780,89 +1960,64 @@ pub fn generate_em_calibration_gcode(
             }
 
             let base_mult = if is_first {
-                base_em * config.gcode.first_layer_flow_multiplier
-            } else if is_buffer {
+                base_em * gcfg.first_layer_flow_multiplier
+            } else if is_buffer || is_cap {
                 base_em
             } else {
                 coupon.effective_flow_mult
             };
             let wall_spd = if is_first {
-                config.gcode.first_layer_speed_mms
+                gcfg.first_layer_speed_mms
             } else {
-                config.gcode.outer_wall_speed_mms
+                gcfg.outer_wall_speed_mms
             };
             let infill_spd = if is_first {
-                config.gcode.first_layer_speed_mms
+                gcfg.first_layer_speed_mms
+            } else if is_cap {
+                gcfg.solid_infill_speed_mms.min(60.0)
             } else if is_top_test {
                 coupon.top_speed_mms
             } else {
-                config.gcode.solid_infill_speed_mms
+                gcfg.solid_infill_speed_mms
             };
 
-            // 1. Tab + Body Outer Perimeter
-            builder.add_rect_loop(
-                tab_u_min,
-                tab_v_min,
-                tab_u_max,
-                tab_v_max,
-                z_h,
-                line_w,
-                cur_h,
-                wall_spd,
-                config.gcode.outer_wall_accel_mms2,
-                base_mult,
-                pa_base,
-                PlannedMoveKind::OuterWall,
-                0,
-                is_first,
-            );
-            builder.add_rect_loop(
-                body_u_min,
-                body_v_min,
-                body_u_max,
-                body_v_max,
-                z_h,
-                line_w,
-                cur_h,
-                wall_spd,
-                config.gcode.outer_wall_accel_mms2,
-                base_mult,
-                pa_base,
-                PlannedMoveKind::OuterWall,
-                0,
-                is_first,
-            );
-            // Inner wall loop around main body
-            builder.add_rect_loop(
-                body_u_min + line_w,
-                body_v_min + line_w,
-                body_u_max - line_w,
-                body_v_max - line_w,
-                z_h,
-                line_w,
-                cur_h,
-                wall_spd,
-                config.gcode.inner_wall_accel_mms2,
-                base_mult,
-                pa_base,
-                PlannedMoveKind::InnerWall,
-                1,
-                is_first,
-            );
-
-            // Stadium cross-section solid infill pitch:
-            // On upper layers, `a_bead = cur_h * (line_w - (1 - pi/4) * cur_h)`, so 100% space-filling
-            // centerline pitch at EM=1.0 is `line_w - (1 - pi/4) * cur_h`.
             let solid_spacing = if is_first {
                 line_w
             } else {
                 (line_w - (1.0 - std::f32::consts::FRAC_PI_4) * cur_h).max(0.5 * line_w)
             };
 
-            // Solid fill inside the tab so the embossed label has a flat roof.
-            // Outer tab wall centerline is at `tab_u_min` (inner bead edge at `+0.50 * line_w`);
-            // placing the serpentine turnaround boundary at `+0.55 * line_w` overlaps the wall bead
-            // by ~45% of line width and eliminates perimeter sawtooth gaps.
+            let tab_infill_spd = if is_cap { infill_spd } else { wall_spd };
+            let tab_pa = pa_for_bead(line_w, cur_h, tab_infill_spd, base_em, is_first);
+            let wall_pa = pa_for_bead(line_w, cur_h, wall_spd, base_mult, is_first);
+            let infill_pa = pa_for_bead(line_w, cur_h, infill_spd, base_mult, is_first);
+
+            // 1. Tab outer perimeter starting & ending at the bottom-left corner `(tab_u_min, tab_v_min)`
+            //    so inter-coupon travels arriving from the left never cut across the lower-left notch.
+            let tab_loop = [
+                [tab_u_min, tab_v_min],
+                [tab_u_min, tab_v_max],
+                [tab_u_max, tab_v_max],
+                [tab_u_max, tab_v_min],
+                [tab_u_min, tab_v_min],
+            ];
+            builder.add_polyline_2d(
+                &tab_loop,
+                z_h,
+                line_w,
+                cur_h,
+                wall_spd,
+                gcfg.outer_wall_accel_mms2,
+                base_mult,
+                wall_pa,
+                PlannedMoveKind::OuterWall,
+                0,
+                is_first,
+            );
+
+            // 2. Solid/buffer fill inside the tab immediately after tab perimeter so the subsequent
+            //    move to `(body_u_min, tab_v_min)` stays entirely within the tab and never crosses
+            //    the open air notch below `tab_v_min`.
             builder.add_monotonic_rect_infill(
                 tab_u_min + 0.55 * line_w,
                 tab_v_min + 0.55 * line_w,
@@ -1877,11 +2032,61 @@ pub fn generate_em_calibration_gcode(
                 layer_idx as usize,
                 line_w,
                 cur_h,
-                wall_spd,
-                config.gcode.infill_accel_mms2,
+                tab_infill_spd,
+                gcfg.infill_accel_mms2,
                 base_em,
-                pa_base,
+                tab_pa,
                 PlannedMoveKind::SolidInfill,
+                is_first,
+            );
+
+            // 3. Body outer perimeter starting & ending along the shared wall at `(body_u_min, tab_v_min)`
+            let body_loop = [
+                [body_u_min, tab_v_min],
+                [body_u_min, body_v_min],
+                [body_u_max, body_v_min],
+                [body_u_max, body_v_max],
+                [body_u_min, body_v_max],
+                [body_u_min, tab_v_min],
+            ];
+            builder.add_polyline_2d(
+                &body_loop,
+                z_h,
+                line_w,
+                cur_h,
+                wall_spd,
+                gcfg.outer_wall_accel_mms2,
+                base_mult,
+                wall_pa,
+                PlannedMoveKind::OuterWall,
+                0,
+                is_first,
+            );
+            // Inner wall loop around main body
+            let iw_u_min = body_u_min + line_w;
+            let iw_v_min = body_v_min + line_w;
+            let iw_u_max = body_u_max - line_w;
+            let iw_v_max = body_v_max - line_w;
+            let iw_v_start = tab_v_min.max(iw_v_min).min(iw_v_max);
+            let iw_loop = [
+                [iw_u_min, iw_v_start],
+                [iw_u_min, iw_v_min],
+                [iw_u_max, iw_v_min],
+                [iw_u_max, iw_v_max],
+                [iw_u_min, iw_v_max],
+                [iw_u_min, iw_v_start],
+            ];
+            builder.add_polyline_2d(
+                &iw_loop,
+                z_h,
+                line_w,
+                cur_h,
+                wall_spd,
+                gcfg.inner_wall_accel_mms2,
+                base_mult,
+                wall_pa,
+                PlannedMoveKind::InnerWall,
+                1,
                 is_first,
             );
 
@@ -1898,9 +2103,9 @@ pub fn generate_em_calibration_gcode(
                     line_w,
                     cur_h,
                     infill_spd,
-                    config.gcode.infill_accel_mms2,
+                    gcfg.infill_accel_mms2,
                     base_mult,
-                    pa_base,
+                    infill_pa,
                     PlannedMoveKind::SolidInfill,
                     true,
                 );
@@ -1917,10 +2122,30 @@ pub fn generate_em_calibration_gcode(
                     line_w,
                     cur_h,
                     infill_spd,
-                    config.gcode.infill_accel_mms2,
+                    gcfg.infill_accel_mms2,
                     base_mult,
-                    pa_base,
+                    infill_pa,
                     PlannedMoveKind::SparseInfill,
+                    false,
+                );
+            } else if is_cap {
+                // Solid transition cap layer at moderate speed over the sparse buffer so high-flow
+                // top test layers print onto a continuous void-free foundation.
+                builder.add_monotonic_rect_infill(
+                    body_u_min + 1.55 * line_w,
+                    body_v_min + 1.55 * line_w,
+                    body_u_max - 1.55 * line_w,
+                    body_v_max - 1.55 * line_w,
+                    z_h,
+                    solid_spacing,
+                    layer_idx as usize,
+                    line_w,
+                    cur_h,
+                    infill_spd,
+                    gcfg.infill_accel_mms2,
+                    base_mult,
+                    infill_pa,
+                    PlannedMoveKind::SolidInfill,
                     false,
                 );
             } else {
@@ -1942,9 +2167,9 @@ pub fn generate_em_calibration_gcode(
                     line_w,
                     cur_h,
                     infill_spd,
-                    config.gcode.inner_wall_accel_mms2,
+                    gcfg.inner_wall_accel_mms2,
                     coupon.effective_flow_mult,
-                    pa_base,
+                    infill_pa,
                     PlannedMoveKind::InnerWall,
                     2,
                     false,
@@ -1960,9 +2185,9 @@ pub fn generate_em_calibration_gcode(
                     line_w,
                     cur_h,
                     infill_spd,
-                    config.gcode.infill_accel_mms2,
+                    gcfg.infill_accel_mms2,
                     coupon.effective_flow_mult,
-                    pa_base,
+                    infill_pa,
                     PlannedMoveKind::SolidInfill,
                     false,
                 );
@@ -2010,6 +2235,7 @@ pub fn generate_pa_calibration_gcode(
     config: &SlicerConfig,
 ) -> PlannedGcodeResult {
     let basis = CalibrationBasis::from_config_with_tool(config, spec.tool_index);
+    let gcfg = &basis.effective_gcfg;
     let d_noz = basis.nozzle_diam_mm;
     let h_first = config.slicing.layer_height.first_layer_mm.clamp(0.15, 0.32);
     let h_layer = config.slicing.layer_height.target_mm.clamp(0.10, 0.30);
@@ -2023,42 +2249,76 @@ pub fn generate_pa_calibration_gcode(
         .collect();
 
     // Determine banks: (bank_title, v_offset, width_mm, v_fast_mms, actual_q_mm3s)
-    let base_em = config.gcode.extrusion_multiplier;
+    let base_em = gcfg.extrusion_multiplier;
     let std_w = (d_noz * 1.12).max(0.42);
     let std_area =
         h_layer * (std_w - h_layer) + std::f32::consts::FRAC_PI_4 * h_layer * h_layer;
+    let max_calib_speed = if gcfg.use_stepper_dynamics {
+        gcfg.max_stepper_speed_mms.clamp(300.0, 500.0)
+    } else {
+        450.0
+    };
 
-    let banks: Vec<(&str, f32, f32, f32, f32)> = match spec.mode {
+    let banks: Vec<(String, f32, f32, f32, f32)> = match spec.mode {
         PaCalibrationMode::SingleBand => {
-            let v_fast = spec.fast_speed_mms.clamp(40.0, 350.0);
+            let v_fast = spec.fast_speed_mms.clamp(40.0, max_calib_speed);
             let q_actual = std_area * v_fast * base_em;
-            vec![("PA", 0.0, std_w, v_fast, q_actual)]
+            vec![("PA".to_string(), 0.0, std_w, v_fast, q_actual)]
         }
         PaCalibrationMode::DualBandShearThinning => {
-            let q_low = config.gcode.pa_ref_low_flow_mm3s.max(2.0);
-            let v_fast_low = (q_low / (std_area * base_em).max(0.02)).clamp(35.0, 120.0);
-            let q_low_actual = std_area * v_fast_low * base_em;
-
-            let hi_w = (d_noz * 1.40).max(0.54);
-            let hi_area =
-                h_layer * (hi_w - h_layer) + std::f32::consts::FRAC_PI_4 * h_layer * h_layer;
-            let q_high = config.gcode.pa_ref_high_flow_mm3s.max(q_low + 4.0);
-            let v_fast_high = (q_high / (hi_area * base_em).max(0.02)).clamp(100.0, 300.0);
-            let q_high_actual = hi_area * v_fast_high * base_em;
+            let q_low = gcfg.pa_ref_low_flow_mm3s.max(2.0);
+            let (low_w, v_fast_low, q_low_actual) =
+                compute_pa_bank_width_and_speed(q_low, d_noz, h_layer, base_em, max_calib_speed);
+            let q_high = gcfg.pa_ref_high_flow_mm3s.max(q_low + 4.0);
+            let (hi_w, v_fast_high, q_high_actual) =
+                compute_pa_bank_width_and_speed(q_high, d_noz, h_layer, base_em, max_calib_speed);
 
             vec![
-                ("LOW Q", -34.0, std_w, v_fast_low, q_low_actual),
-                ("HIGH Q", 34.0, hi_w, v_fast_high, q_high_actual),
+                ("LOW Q".to_string(), -34.0, low_w, v_fast_low, q_low_actual),
+                ("HIGH Q".to_string(), 34.0, hi_w, v_fast_high, q_high_actual),
             ]
+        }
+        PaCalibrationMode::MultiBandTable => {
+            let mut flows: Vec<f32> = spec
+                .multi_band_flows_mm3s
+                .iter()
+                .copied()
+                .filter(|q| q.is_finite())
+                .map(|q| q.clamp(1.0, 100.0))
+                .collect();
+            flows.sort_by(|a, b| a.total_cmp(b));
+            if flows.len() < 2 {
+                flows = default_pa_multi_band_flows();
+            }
+            if flows.len() > 4 {
+                flows.truncate(4);
+            }
+            let n_banks = flows.len();
+            let pitch_v = if n_banks >= 4 { 54.0 } else { 62.0 };
+            flows
+                .into_iter()
+                .enumerate()
+                .map(|(idx, q_target)| {
+                    let v_center = (idx as f32 - 0.5 * (n_banks - 1) as f32) * pitch_v;
+                    let (w, spd, actual_q) = compute_pa_bank_width_and_speed(
+                        q_target,
+                        d_noz,
+                        h_layer,
+                        base_em,
+                        max_calib_speed,
+                    );
+                    (format!("BAND {}", idx + 1), v_center, w, spd, actual_q)
+                })
+                .collect()
         }
     };
 
     let chevron_spacing_u = 5.0f32;
     let leg_lead_mm = 2.5f32; // Short slow lead-in/out right at the frame wall
-    let leg_fast_mm = 29.5f32; // Continuous fast run all the way into and out of the 90° apex!
-    let leg_total = leg_lead_mm + leg_fast_mm; // 32 mm along 45-deg leg
+    let leg_fast_mm = if banks.len() >= 4 { 22.0f32 } else { 29.5f32 }; // Continuous fast run into and out of the 90° apex!
+    let leg_total = leg_lead_mm + leg_fast_mm;
     let cos45 = std::f32::consts::FRAC_1_SQRT_2;
-    let half_span_v = leg_total * cos45; // ~22.6 mm per half-chevron
+    let half_span_v = leg_total * cos45;
     let apex_du = leg_total * cos45;
 
     let array_u_span = ((pa_values.len().saturating_sub(1)) as f32) * chevron_spacing_u + apex_du;
@@ -2082,25 +2342,30 @@ pub fn generate_pa_calibration_gcode(
         };
         let cur_h = if is_first { h_first } else { h_layer };
         let layer_flow = if is_first {
-            base_em * config.gcode.first_layer_flow_multiplier
+            base_em * gcfg.first_layer_flow_multiplier
         } else {
             base_em
         };
 
         let mut builder = LayerSegmentBuilder::new(&basis, config, prev_layer_end_bed);
 
-        for &(bank_label, bank_v_center, bank_w, bank_v_fast, bank_q_mm3s) in &banks {
+        for (bank_label, bank_v_center, bank_w, bank_v_fast, bank_q_mm3s) in &banks {
+            let bank_label = bank_label.as_str();
+            let bank_v_center = *bank_v_center;
+            let bank_w = *bank_w;
+            let bank_v_fast = *bank_v_fast;
+            let bank_q_mm3s = *bank_q_mm3s;
             let v_bot = bank_v_center - half_span_v;
             let v_top = bank_v_center + half_span_v;
             let frame_u_min = start_u_base - 4.0;
             let frame_u_max = start_u_base + array_u_span + 4.0;
             let frame_spd = if is_first {
-                config.gcode.first_layer_speed_mms
+                gcfg.first_layer_speed_mms
             } else {
-                config.gcode.outer_wall_speed_mms
+                gcfg.outer_wall_speed_mms
             };
             let frame_accel = if is_first {
-                config.gcode.outer_wall_accel_mms2
+                gcfg.outer_wall_accel_mms2
             } else {
                 test_accel
             };
@@ -2347,7 +2612,7 @@ pub fn generate_pa_calibration_gcode(
 
     let banks_summary: String = banks
         .iter()
-        .map(|&(lbl, _, w, spd, q)| format!("{lbl}: {q:.1} mm³/s ({spd:.0} mm/s @ {w:.2} mm width)"))
+        .map(|(lbl, _, w, spd, q)| format!("{lbl}: {q:.1} mm³/s ({spd:.0} mm/s @ {w:.2} mm width)"))
         .collect::<Vec<_>>()
         .join(" | ");
     let summary = format!(
@@ -2953,5 +3218,157 @@ mod tests {
             .iter()
             .flat_map(|l| &l.segments)
             .all(|s| s.tool_id == 1));
+    }
+
+    #[test]
+    fn test_em_pass3_die_swell_uses_high_flow_pa_solid_cap_notch_free_routing_and_end_retract() {
+        let mut cfg = SlicerConfig::default();
+        cfg.gcode.gcode_origin_at_bed_center = true;
+        cfg.gcode.enable_dynamic_pa = true;
+        cfg.gcode.wipe_length_mm = 1.0;
+        cfg.gcode.retract_length_mm = 0.8;
+        cfg.tools[1].pa_low_flow_s = 0.050;
+        cfg.tools[1].pa_high_flow_s = 0.018;
+
+        let mut spec = EmCalibrationSpec::default();
+        spec.apply_pass_defaults(EmCalibrationPass::Pass3HighFlowDieSwell, 1.0);
+        spec.tool_index = Some(1);
+
+        let res = generate_em_calibration_gcode(&spec, &cfg);
+        assert_eq!(res.layers.len(), (1 + 2 + 1 + spec.top_test_layers + 1) as usize);
+
+        // 1. Solid transition cap layer (layer 3) runs at <= 60 mm/s and base_em
+        let cap_infill: Vec<&PlannedSegment> = res.layers[3]
+            .segments
+            .iter()
+            .filter(|s| s.kind == PlannedMoveKind::SolidInfill)
+            .collect();
+        assert!(!cap_infill.is_empty());
+        assert!(cap_infill.iter().all(|s| s.nominal_speed_mms <= 60.01));
+        assert!(cap_infill
+            .iter()
+            .all(|s| (s.extrusion_multiplier - 1.0).abs() < 1.0e-3));
+
+        // 2. High-flow top test layers (4..=7) use pa_high_flow_s (not hardcoded pa_low_flow_s = 0.050)
+        for l_idx in 4..=7 {
+            let hf_segs: Vec<&PlannedSegment> = res.layers[l_idx]
+                .segments
+                .iter()
+                .filter(|s| s.kind == PlannedMoveKind::SolidInfill && s.nominal_speed_mms > 80.0)
+                .collect();
+            assert!(!hf_segs.is_empty(), "Expected high-flow infill on layer {l_idx}");
+            for s in hf_segs {
+                assert!(
+                    s.pressure_advance_s <= 0.025,
+                    "Expected high-flow PA <= 0.025 on layer {l_idx}, got {}",
+                    s.pressure_advance_s
+                );
+            }
+        }
+        assert!(
+            res.min_pa_s < 0.025 && res.max_pa_s > res.min_pa_s + 0.012,
+            "Expected PA to span low and high flow constants: min={}, max={}",
+            res.min_pa_s,
+            res.max_pa_s
+        );
+
+        // 3. No travel segment crosses the lower-left notch air gap of any coupon
+        let n_coupons = 7usize;
+        let cols = 3usize;
+        let rows = n_coupons.div_ceil(cols);
+        let body_w = spec.coupon_width_mm;
+        let body_d = spec.coupon_depth_mm;
+        let tab_w = 9.0f32;
+        let tab_d = (body_d * 0.68).max(10.0);
+        let tile_total_w = body_w + tab_w;
+        let gap_u = 6.0f32;
+        let gap_v = 6.0f32;
+        let origin_u = -0.5 * ((cols as f32) * tile_total_w + ((cols - 1) as f32) * gap_u);
+        let origin_v = -0.5 * ((rows as f32) * body_d + ((rows - 1) as f32) * gap_v);
+        for layer in &res.layers[..(res.layers.len() - 1)] {
+            for seg in layer
+                .segments
+                .iter()
+                .filter(|s| s.kind == PlannedMoveKind::Travel)
+            {
+                for c_idx in 0..n_coupons {
+                    let u0 = origin_u + ((c_idx % cols) as f32) * (tile_total_w + gap_u);
+                    let v0 = origin_v + ((c_idx / cols) as f32) * (body_d + gap_v);
+                    let tab_v_min = v0 + 0.5 * (body_d - tab_d);
+                    let in_coupon_bbox = |p: Vec3| -> bool {
+                        p.x >= u0 - 0.5
+                            && p.x <= u0 + tile_total_w + 0.5
+                            && p.y >= v0 - 0.5
+                            && p.y <= v0 + body_d + 0.5
+                    };
+                    if !(in_coupon_bbox(seg.p0_bed) && in_coupon_bbox(seg.p1_bed)) {
+                        continue;
+                    }
+                    for k in 1..16 {
+                        let t = k as f32 / 16.0;
+                        let p = seg.p0_bed.lerp(seg.p1_bed, t);
+                        let in_notch = p.x > u0 + 0.1
+                            && p.x < u0 + tab_w - 0.1
+                            && p.y > v0 + 0.1
+                            && p.y < tab_v_min - 0.1;
+                        assert!(
+                            !in_notch,
+                            "Layer {} travel ({:.2},{:.2})->({:.2},{:.2}) crossed coupon {c_idx} lower-left notch",
+                            layer.layer_index, seg.p0_bed.x, seg.p0_bed.y, seg.p1_bed.x, seg.p1_bed.y
+                        );
+                    }
+                }
+            }
+        }
+
+        // 4. Wipe segments emitted before retracted travels, plus end-of-calibration retract & lift
+        assert!(res
+            .layers
+            .iter()
+            .flat_map(|l| &l.segments)
+            .any(|s| s.kind == PlannedMoveKind::Wipe));
+        assert!(res.gcode_text.contains("; End-of-calibration retract"));
+        assert!(res.gcode_text.contains("; End-of-calibration clearance lift"));
+    }
+
+    #[test]
+    fn test_pa_multi_band_table_and_high_flow_headroom() {
+        let mut cfg = SlicerConfig::default();
+        cfg.gcode.gcode_origin_at_bed_center = true;
+
+        // 1. High-flow headroom helper widens bead above 300 mm/s so 35 mm³/s is reachable on 0.4 mm nozzle
+        let (w_hi, v_hi, q_hi) = compute_pa_bank_width_and_speed(35.0, 0.40, 0.20, 1.0, 450.0);
+        assert!(w_hi > 0.56 && w_hi <= 0.701, "w_hi={w_hi}");
+        assert!(v_hi <= 450.0 && q_hi >= 34.0, "v_hi={v_hi}, q_hi={q_hi}");
+
+        // 2. 3-band MultiBandTable generates 3 distinct bands spanning low/mid/high flow
+        let spec3 = PaCalibrationSpec {
+            mode: PaCalibrationMode::MultiBandTable,
+            multi_band_flows_mm3s: vec![4.0, 15.0, 32.0],
+            pa_start_s: 0.010,
+            pa_end_s: 0.050,
+            pa_step_s: 0.010,
+            ..Default::default()
+        };
+        let res3 = generate_pa_calibration_gcode(&spec3, &cfg);
+        assert!(res3.gcode_text.contains("BAND 1:"));
+        assert!(res3.gcode_text.contains("BAND 2:"));
+        assert!(res3.gcode_text.contains("BAND 3:"));
+        assert!(res3.gcode_text.contains("SET_PRESSURE_ADVANCE ADVANCE=0.0100"));
+        assert!(res3.gcode_text.contains("SET_PRESSURE_ADVANCE ADVANCE=0.0500"));
+
+        // 3. 4-band MultiBandTable uses compact leg length so all 4 banks fit inside a 256 mm bed
+        let spec4 = PaCalibrationSpec {
+            mode: PaCalibrationMode::MultiBandTable,
+            multi_band_flows_mm3s: vec![4.0, 12.0, 22.0, 34.0],
+            pa_start_s: 0.010,
+            pa_end_s: 0.050,
+            pa_step_s: 0.010,
+            ..Default::default()
+        };
+        let res4 = generate_pa_calibration_gcode(&spec4, &cfg);
+        assert!(res4.gcode_text.contains("BAND 4:"));
+        let y_span = res4.bbox_max_bed.y - res4.bbox_min_bed.y;
+        assert!(y_span < 220.0, "Expected 4-band PA table Y span < 220 mm, got {y_span:.1}");
     }
 }

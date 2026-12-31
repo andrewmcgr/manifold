@@ -91,6 +91,41 @@ impl ClearancePointXZ {
     }
 }
 
+/// Single calibrated `(flow_mm3s, pa_s)` knot on a multi-point Pressure Advance curve.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PaFlowPoint {
+    pub flow_mm3s: f32,
+    pub pa_s: f32,
+}
+
+impl PaFlowPoint {
+    pub const fn new(flow_mm3s: f32, pa_s: f32) -> Self {
+        Self { flow_mm3s, pa_s }
+    }
+}
+
+/// Filters finite points, clamps ranges, sorts ascending by `flow_mm3s`, and collapses
+/// near-duplicate flow knots (`< 0.05 mm³/s` apart, keeping the later value).
+pub fn sanitize_pa_flow_table(table: &mut Vec<PaFlowPoint>) {
+    table.retain(|p| p.flow_mm3s.is_finite() && p.pa_s.is_finite());
+    for p in table.iter_mut() {
+        p.flow_mm3s = p.flow_mm3s.clamp(0.2, 120.0);
+        p.pa_s = p.pa_s.clamp(0.0, 0.5);
+    }
+    table.sort_by(|a, b| a.flow_mm3s.total_cmp(&b.flow_mm3s));
+    let mut deduped: Vec<PaFlowPoint> = Vec::with_capacity(table.len());
+    for p in table.drain(..) {
+        if let Some(last) = deduped.last_mut() {
+            if (p.flow_mm3s - last.flow_mm3s).abs() < 0.05 {
+                *last = p;
+                continue;
+            }
+        }
+        deduped.push(p);
+    }
+    *table = deduped;
+}
+
 /// Geometry representation mode for a tool's collision clearance envelope in the local nozzle frame
 /// $(\hat{\mathbf{x}}_{\text{nozzle}}, \hat{\mathbf{y}}_{\text{nozzle}}, \hat{\mathbf{z}}_{\text{nozzle}})$.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -178,6 +213,13 @@ pub struct ToolConfig {
     pub pa_low_flow_s: f32,
     /// High-flow Pressure Advance time constant `pa_high_flow_s` (s) for this tool's filament.
     pub pa_high_flow_s: f32,
+    /// When `true` (and `pa_flow_table.len() >= 2`), evaluate PA via piecewise-linear interpolation
+    /// over `pa_flow_table` instead of the 2-point power-law fit.
+    #[serde(default)]
+    pub use_pa_flow_table: bool,
+    /// Optional multi-point `(flow_mm3s, pa_s)` calibration table for this tool's filament.
+    #[serde(default)]
+    pub pa_flow_table: Vec<PaFlowPoint>,
     /// Low-flow viscoelastic die swell ratio (`>= 1.0`) for this tool's filament.
     pub swell_low: f32,
     /// High-flow viscoelastic die swell ratio (`>= 1.0`) for this tool's filament.
@@ -343,6 +385,8 @@ impl ToolConfig {
                 > 1.0e-4
             || (self.pa_low_flow_s - def.pa_low_flow_s).abs() > 1.0e-5
             || (self.pa_high_flow_s - def.pa_high_flow_s).abs() > 1.0e-5
+            || self.use_pa_flow_table
+            || !self.pa_flow_table.is_empty()
             || (self.swell_low - def.swell_low).abs() > 1.0e-4
             || (self.swell_high - def.swell_high).abs() > 1.0e-4
     }
@@ -373,6 +417,10 @@ impl ToolConfig {
         }
         if self.pa_high_flow_s.is_finite() && self.pa_high_flow_s >= 0.0 {
             cfg.pa_high_flow_s = self.pa_high_flow_s;
+        }
+        cfg.use_pa_flow_table = self.use_pa_flow_table;
+        if !self.pa_flow_table.is_empty() {
+            cfg.pa_flow_table = self.pa_flow_table.clone();
         }
         if self.swell_low.is_finite() && self.swell_low >= 1.0 {
             cfg.swell_low = self.swell_low;
@@ -416,6 +464,8 @@ impl ToolConfig {
             wave_overhang_fan_speed_percent: 100.0,
             pa_low_flow_s: 0.042,
             pa_high_flow_s: 0.024,
+            use_pa_flow_table: false,
+            pa_flow_table: Vec::new(),
             swell_low: 1.03,
             swell_high: 1.10,
             has_rotational_axes: true,
@@ -2915,6 +2965,10 @@ pub struct GcodeProcessConfig {
     pub pa_high_flow_s: f32,
     pub pa_ref_low_flow_mm3s: f32,
     pub pa_ref_high_flow_mm3s: f32,
+    #[serde(default)]
+    pub use_pa_flow_table: bool,
+    #[serde(default)]
+    pub pa_flow_table: Vec<PaFlowPoint>,
     pub swell_low: f32,
     pub swell_high: f32,
     /// Additional extrusion multiplier for circular Bridge extrusions (applied on top of PA, die swell, etc.).
@@ -3025,6 +3079,8 @@ impl Default for GcodeProcessConfig {
             pa_high_flow_s: 0.024,
             pa_ref_low_flow_mm3s: 2.0,
             pa_ref_high_flow_mm3s: 14.0,
+            use_pa_flow_table: false,
+            pa_flow_table: Vec::new(),
             swell_low: 1.03,
             swell_high: 1.10,
             bridge_flow_multiplier: 0.95,
@@ -3153,6 +3209,7 @@ impl GcodeProcessConfig {
         self.pa_ref_high_flow_mm3s = self
             .pa_ref_high_flow_mm3s
             .clamp(self.pa_ref_low_flow_mm3s + 0.5, 100.0);
+        sanitize_pa_flow_table(&mut self.pa_flow_table);
         self.swell_low = self.swell_low.clamp(1.0, 2.0);
         self.swell_high = self.swell_high.clamp(self.swell_low, 2.0);
         self.bridge_flow_multiplier = self.bridge_flow_multiplier.clamp(0.2, 2.0);
@@ -4087,6 +4144,8 @@ impl SlicerConfig {
         if tool.pa_high_flow_s.is_finite() && tool.pa_high_flow_s >= 0.0 {
             self.gcode.pa_high_flow_s = tool.pa_high_flow_s;
         }
+        self.gcode.use_pa_flow_table = tool.use_pa_flow_table;
+        self.gcode.pa_flow_table = tool.pa_flow_table.clone();
         if tool.swell_low.is_finite() && tool.swell_low >= 1.0 {
             self.gcode.swell_low = tool.swell_low;
         }
@@ -4117,6 +4176,8 @@ impl SlicerConfig {
             tool.wave_overhang_fan_speed_percent = g.wave_overhang_fan_speed_percent;
             tool.pa_low_flow_s = g.pa_low_flow_s;
             tool.pa_high_flow_s = g.pa_high_flow_s;
+            tool.use_pa_flow_table = g.use_pa_flow_table;
+            tool.pa_flow_table = g.pa_flow_table.clone();
             tool.swell_low = g.swell_low;
             tool.swell_high = g.swell_high;
         }
@@ -5326,6 +5387,15 @@ pub const PARAMETER_DOCS: &[ParameterDoc] = &[
         details: "Viscoelastic polymer melts expand radially exiting the nozzle orifice (die swell increases with shear rate). Expressing die swell as reciprocal extrusion multipliers (< 1.0×) scales down flow and insets outer walls at high shear rates to prevent over-extrusion.",
     },
     ParameterDoc {
+        key: "gcode.pa_flow_table",
+        category: "Rheology, Die Swell & Dynamic PA",
+        title: "Multi-Point PA Flow Table (Q → k)",
+        units: "mm³/s → s",
+        default_value: "Off (2-point power-law fit)",
+        summary: "Optional piecewise-linear lookup table of `(flow_mm3s, pa_s)` knots overriding the 2-point power-law PA fit.",
+        details: "Captures non-monotonic / U-shaped PA curves where shear-thinning lowers `k` at mid flow and melt-core cooling pushes `k` back up near the hotend's volumetric limit. Values outside the table clamp to the first and last knot.",
+    },
+    ParameterDoc {
         key: "gcode.enable_dynamic_pa",
         category: "Printer Motion & Firmware",
         title: "Emit Dynamic Pressure Advance Commands (SET_PRESSURE_ADVANCE / M572)",
@@ -6141,5 +6211,42 @@ mod tests {
         clamped.sanitize();
         assert_eq!(clamped.orientation_relaxation_strength, 0.0);
         assert_eq!(clamped.orientation_relaxation_max_dev_deg, 0.0);
+    }
+
+    #[test]
+    fn test_pa_flow_table_defaults_sanitize_and_tool_effective_override() {
+        let mut cfg = SlicerConfig::default();
+        assert!(!cfg.gcode.use_pa_flow_table);
+        assert!(cfg.gcode.pa_flow_table.is_empty());
+
+        cfg.gcode.pa_flow_table = vec![
+            PaFlowPoint::new(26.0, 0.030),
+            PaFlowPoint::new(4.0, 0.038),
+            PaFlowPoint::new(14.0, 0.025),
+            PaFlowPoint::new(14.02, 0.024), // duplicate within 0.05 mm3/s -> replaces prior
+            PaFlowPoint::new(f32::NAN, 0.020),
+            PaFlowPoint::new(200.0, 0.9),   // clamped to (120.0, 0.5)
+        ];
+        cfg.gcode.sanitize();
+        assert_eq!(cfg.gcode.pa_flow_table.len(), 4);
+        assert!((cfg.gcode.pa_flow_table[0].flow_mm3s - 4.0).abs() < 1.0e-4);
+        assert!((cfg.gcode.pa_flow_table[1].flow_mm3s - 14.02).abs() < 1.0e-4);
+        assert!((cfg.gcode.pa_flow_table[1].pa_s - 0.024).abs() < 1.0e-4);
+        assert!((cfg.gcode.pa_flow_table[2].flow_mm3s - 26.0).abs() < 1.0e-4);
+        assert!((cfg.gcode.pa_flow_table[3].flow_mm3s - 120.0).abs() < 1.0e-4);
+        assert!((cfg.gcode.pa_flow_table[3].pa_s - 0.5).abs() < 1.0e-4);
+
+        let mut tool = ToolConfig::standard_tool(1, "T1", 0.40, 220.0);
+        assert!(!tool.has_custom_filament_config());
+        tool.use_pa_flow_table = true;
+        tool.pa_flow_table = vec![
+            PaFlowPoint::new(4.0, 0.040),
+            PaFlowPoint::new(16.0, 0.022),
+            PaFlowPoint::new(28.0, 0.031),
+        ];
+        assert!(tool.has_custom_filament_config());
+        let eff = tool.effective_gcode_config(&GcodeProcessConfig::default());
+        assert!(eff.use_pa_flow_table);
+        assert_eq!(eff.pa_flow_table.len(), 3);
     }
 }

@@ -659,6 +659,10 @@ pub struct FilamentPreset {
     pub pa_high_flow_s: f32,
     pub pa_ref_low_flow_mm3s: f32,
     pub pa_ref_high_flow_mm3s: f32,
+    #[serde(default)]
+    pub use_pa_flow_table: bool,
+    #[serde(default)]
+    pub pa_flow_table: Vec<crate::config::PaFlowPoint>,
     pub swell_low: f32,
     pub swell_high: f32,
     pub enable_transient_pressure_comp: bool,
@@ -718,6 +722,8 @@ impl FilamentPreset {
             pa_high_flow_s: cfg.gcode.pa_high_flow_s,
             pa_ref_low_flow_mm3s: cfg.gcode.pa_ref_low_flow_mm3s,
             pa_ref_high_flow_mm3s: cfg.gcode.pa_ref_high_flow_mm3s,
+            use_pa_flow_table: cfg.gcode.use_pa_flow_table,
+            pa_flow_table: cfg.gcode.pa_flow_table.clone(),
             swell_low: cfg.gcode.swell_low,
             swell_high: cfg.gcode.swell_high,
             enable_transient_pressure_comp: cfg.gcode.enable_transient_pressure_comp,
@@ -746,6 +752,8 @@ impl FilamentPreset {
         tool.wave_overhang_fan_speed_percent = self.wave_overhang_fan_speed_percent;
         tool.pa_low_flow_s = self.pa_low_flow_s;
         tool.pa_high_flow_s = self.pa_high_flow_s;
+        tool.use_pa_flow_table = self.use_pa_flow_table;
+        tool.pa_flow_table = self.pa_flow_table.clone();
         tool.swell_low = self.swell_low;
         tool.swell_high = self.swell_high;
     }
@@ -778,6 +786,8 @@ impl FilamentPreset {
         cfg.gcode.pa_high_flow_s = self.pa_high_flow_s;
         cfg.gcode.pa_ref_low_flow_mm3s = self.pa_ref_low_flow_mm3s;
         cfg.gcode.pa_ref_high_flow_mm3s = self.pa_ref_high_flow_mm3s;
+        cfg.gcode.use_pa_flow_table = self.use_pa_flow_table;
+        cfg.gcode.pa_flow_table = self.pa_flow_table.clone();
         cfg.gcode.swell_low = self.swell_low;
         cfg.gcode.swell_high = self.swell_high;
         cfg.gcode.enable_transient_pressure_comp = self.enable_transient_pressure_comp;
@@ -849,6 +859,13 @@ impl FilamentPreset {
             && approx_eq(self.pa_high_flow_s, cfg.gcode.pa_high_flow_s)
             && approx_eq(self.pa_ref_low_flow_mm3s, cfg.gcode.pa_ref_low_flow_mm3s)
             && approx_eq(self.pa_ref_high_flow_mm3s, cfg.gcode.pa_ref_high_flow_mm3s)
+            && self.use_pa_flow_table == cfg.gcode.use_pa_flow_table
+            && self.pa_flow_table.len() == cfg.gcode.pa_flow_table.len()
+            && self
+                .pa_flow_table
+                .iter()
+                .zip(cfg.gcode.pa_flow_table.iter())
+                .all(|(a, b)| approx_eq(a.flow_mm3s, b.flow_mm3s) && approx_eq(a.pa_s, b.pa_s))
             && approx_eq(self.swell_low, cfg.gcode.swell_low)
             && approx_eq(self.swell_high, cfg.gcode.swell_high)
             && self.enable_transient_pressure_comp == cfg.gcode.enable_transient_pressure_comp

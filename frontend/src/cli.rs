@@ -2906,6 +2906,7 @@ pub fn cmd_calibrate(args: &[String]) -> Result<(), String> {
             }
             let fname = match spec.mode {
                 PaCalibrationMode::DualBandShearThinning => "calib_pa_dualband.gcode",
+                PaCalibrationMode::MultiBandTable => "calib_pa_multiband.gcode",
                 PaCalibrationMode::SingleBand => "calib_pa_singleband.gcode",
             };
             (generate_pa_calibration_gcode(&spec, &cfg), fname)
