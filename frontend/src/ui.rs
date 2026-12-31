@@ -5012,6 +5012,38 @@ fn render_printer_config_tab(
                     )
                     .changed();
             });
+            ui.horizontal(|ui| {
+                dirty_gcode |= ui
+                    .checkbox(
+                        &mut config.machine.relax_infill_orientation,
+                        "Relax Infill & Inner Wall Orientation",
+                    )
+                    .changed();
+                param_help_button(ui, "machine.orientation_relaxation");
+            });
+            if config.machine.relax_infill_orientation {
+                ui.indent("ab_orientation_relaxation_controls", |ui| {
+                    dirty_gcode |= ui
+                        .add(
+                            egui::Slider::new(
+                                &mut config.machine.orientation_relaxation_strength,
+                                0.0..=1.0,
+                            )
+                            .custom_formatter(|v, _| format!("{:.0}%", v * 100.0))
+                            .text("Relaxation Strength"),
+                        )
+                        .changed();
+                    dirty_gcode |= ui
+                        .add(
+                            egui::Slider::new(
+                                &mut config.machine.orientation_relaxation_max_dev_deg,
+                                0.0..=45.0,
+                            )
+                            .text("Max Relaxation Deviation (°)"),
+                        )
+                        .changed();
+                });
+            }
             ui.horizontal_wrapped(|ui| {
                 ui.label("Bed Tilt Rate Model:");
                 for model in BedTiltRateModel::ALL {
@@ -5346,6 +5378,38 @@ fn render_printer_config_tab(
                     )
                     .changed();
             });
+            ui.horizontal(|ui| {
+                dirty_gcode |= ui
+                    .checkbox(
+                        &mut config.machine.relax_infill_orientation,
+                        "Relax Infill & Inner Wall Orientation",
+                    )
+                    .changed();
+                param_help_button(ui, "machine.orientation_relaxation");
+            });
+            if config.machine.relax_infill_orientation {
+                ui.indent("bc_orientation_relaxation_controls", |ui| {
+                    dirty_gcode |= ui
+                        .add(
+                            egui::Slider::new(
+                                &mut config.machine.orientation_relaxation_strength,
+                                0.0..=1.0,
+                            )
+                            .custom_formatter(|v, _| format!("{:.0}%", v * 100.0))
+                            .text("Relaxation Strength"),
+                        )
+                        .changed();
+                    dirty_gcode |= ui
+                        .add(
+                            egui::Slider::new(
+                                &mut config.machine.orientation_relaxation_max_dev_deg,
+                                0.0..=45.0,
+                            )
+                            .text("Max Relaxation Deviation (°)"),
+                        )
+                        .changed();
+                });
+            }
             ui.horizontal(|ui| {
                 dirty_gcode |= ui
                     .checkbox(

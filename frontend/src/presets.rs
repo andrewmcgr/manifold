@@ -93,6 +93,14 @@ fn default_true_preset() -> bool {
     true
 }
 
+fn default_orientation_relaxation_strength_preset() -> f32 {
+    1.0
+}
+
+fn default_orientation_relaxation_max_dev_deg_preset() -> f32 {
+    18.0
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PrinterPreset {
@@ -129,6 +137,12 @@ pub struct PrinterPreset {
     pub b_accel_deg_s2: f32,
     pub c_accel_deg_s2: f32,
     pub orientation_smoothing_window_mm: f32,
+    #[serde(default = "default_true_preset")]
+    pub relax_infill_orientation: bool,
+    #[serde(default = "default_orientation_relaxation_strength_preset")]
+    pub orientation_relaxation_strength: f32,
+    #[serde(default = "default_orientation_relaxation_max_dev_deg_preset")]
+    pub orientation_relaxation_max_dev_deg: f32,
     pub bed_tilts_with_b: bool,
     #[serde(default)]
     pub bed_tilt_rate_model: BedTiltRateModel,
@@ -210,6 +224,9 @@ impl PrinterPreset {
             b_accel_deg_s2: cfg.machine.b_accel_deg_s2,
             c_accel_deg_s2: cfg.machine.c_accel_deg_s2,
             orientation_smoothing_window_mm: cfg.machine.orientation_smoothing_window_mm,
+            relax_infill_orientation: cfg.machine.relax_infill_orientation,
+            orientation_relaxation_strength: cfg.machine.orientation_relaxation_strength,
+            orientation_relaxation_max_dev_deg: cfg.machine.orientation_relaxation_max_dev_deg,
             bed_tilts_with_b: cfg.machine.bed_tilts_with_b,
             bed_tilt_rate_model: cfg.machine.bed_tilt_rate_model,
             maxwell_coupling: cfg.machine.maxwell_coupling.clone(),
@@ -268,6 +285,9 @@ impl PrinterPreset {
         cfg.machine.b_accel_deg_s2 = self.b_accel_deg_s2;
         cfg.machine.c_accel_deg_s2 = self.c_accel_deg_s2;
         cfg.machine.orientation_smoothing_window_mm = self.orientation_smoothing_window_mm;
+        cfg.machine.relax_infill_orientation = self.relax_infill_orientation;
+        cfg.machine.orientation_relaxation_strength = self.orientation_relaxation_strength;
+        cfg.machine.orientation_relaxation_max_dev_deg = self.orientation_relaxation_max_dev_deg;
         cfg.machine.bed_tilts_with_b = self.bed_tilts_with_b;
         cfg.machine.bed_tilt_rate_model = self.bed_tilt_rate_model;
         cfg.machine.maxwell_coupling = self.maxwell_coupling.clone();
@@ -360,6 +380,15 @@ impl PrinterPreset {
             && approx_eq(
                 self.orientation_smoothing_window_mm,
                 cfg.machine.orientation_smoothing_window_mm,
+            )
+            && self.relax_infill_orientation == cfg.machine.relax_infill_orientation
+            && approx_eq(
+                self.orientation_relaxation_strength,
+                cfg.machine.orientation_relaxation_strength,
+            )
+            && approx_eq(
+                self.orientation_relaxation_max_dev_deg,
+                cfg.machine.orientation_relaxation_max_dev_deg,
             )
             && self.bed_tilts_with_b == cfg.machine.bed_tilts_with_b
             && self.bed_tilt_rate_model == cfg.machine.bed_tilt_rate_model

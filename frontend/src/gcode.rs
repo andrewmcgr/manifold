@@ -677,11 +677,28 @@ fn rdp_simplify_open(pts: &[WorkingVertex], tol_sq: f32) -> Vec<WorkingVertex> {
                 .abs();
             let mode_changed = pt.uses_surface_normal != pts[i0].uses_surface_normal
                 || pt.uses_surface_normal != pts[i1].uses_surface_normal;
+            let n_interp = if ab_len_sq > 1.0e-10 {
+                let t = ((p - a).dot(ab) / ab_len_sq).clamp(0.0, 1.0);
+                pts[i0]
+                    .nozzle_bed
+                    .lerp(pts[i1].nozzle_bed, t)
+                    .try_normalize()
+                    .unwrap_or(pts[i0].nozzle_bed)
+            } else {
+                pts[i0].nozzle_bed
+            };
+            let nozzle_dot = pt
+                .nozzle_bed
+                .try_normalize()
+                .unwrap_or(n_interp)
+                .dot(n_interp);
+            let nozzle_changed = nozzle_dot < 0.9994;
             if d_sq > max_d_sq
                 && width_diff <= 0.025
                 && height_diff <= 0.010
                 && angle_diff <= 1.5
                 && !mode_changed
+                && !nozzle_changed
             {
                 max_d_sq = d_sq;
                 split_idx = i;
@@ -689,6 +706,7 @@ fn rdp_simplify_open(pts: &[WorkingVertex], tol_sq: f32) -> Vec<WorkingVertex> {
                 || height_diff > 0.010
                 || angle_diff > 1.5
                 || mode_changed
+                || nozzle_changed
             {
                 max_d_sq = tol_sq + 1.0;
                 split_idx = i;
@@ -838,6 +856,249 @@ fn smooth_chain_nozzle_orientations(
 
     for (pt, dir) in chain.pts.iter_mut().zip(smoothed.into_iter()) {
         pt.nozzle_bed = dir;
+    }
+}
+
+/// Geodesic spherical interpolation between unit vectors `a` and `b`, safe near `0°` and `180°`.
+fn slerp_unit_vec3(a: Vec3, b: Vec3, t: f32, fallback: Vec3) -> Vec3 {
+    let a = a.try_normalize().unwrap_or(fallback);
+    let b = b.try_normalize().unwrap_or(fallback);
+    let t = t.clamp(0.0, 1.0);
+    let dot = a.dot(b).clamp(-1.0, 1.0);
+    if dot > 0.9999 {
+        return a.lerp(b, t).try_normalize().unwrap_or(a);
+    }
+    if dot < -0.9999 {
+        // Pick an orthogonal axis for antipodal slerp
+        let ref_v = if a.dot(Vec3::X).abs() < 0.9 {
+            Vec3::X
+        } else {
+            Vec3::Y
+        };
+        let ortho = a.cross(ref_v).try_normalize().unwrap_or(Vec3::Y);
+        let angle = t * std::f32::consts::PI;
+        return (a * angle.cos() + ortho * angle.sin())
+            .try_normalize()
+            .unwrap_or(fallback);
+    }
+    let theta = dot.acos();
+    let sin_theta = theta.sin();
+    let w_a = ((1.0 - t) * theta).sin() / sin_theta;
+    let w_b = (t * theta).sin() / sin_theta;
+    (a * w_a + b * w_b).try_normalize().unwrap_or(fallback)
+}
+
+/// Clamps unit direction `dir` to lie within `max_angle_rad` of unit vector `axis`.
+fn clamp_vec_to_cone(dir: Vec3, axis: Vec3, max_angle_rad: f32) -> Vec3 {
+    let axis = axis.try_normalize().unwrap_or(Vec3::Z);
+    let dir = dir.try_normalize().unwrap_or(axis);
+    if max_angle_rad <= 1.0e-5 {
+        return axis;
+    }
+    let cos_theta = dir.dot(axis).clamp(-1.0, 1.0);
+    if cos_theta.acos() <= max_angle_rad {
+        return dir;
+    }
+    let perp = (dir - axis * cos_theta).try_normalize().unwrap_or_else(|| {
+        let ref_v = if axis.dot(Vec3::X).abs() < 0.9 {
+            Vec3::X
+        } else {
+            Vec3::Y
+        };
+        axis.cross(ref_v).try_normalize().unwrap_or(Vec3::Y)
+    });
+    (axis * max_angle_rad.cos() + perp * max_angle_rad.sin())
+        .try_normalize()
+        .unwrap_or(axis)
+}
+
+/// Relaxes per-vertex nozzle orientation matching on inner walls and internal
+/// (non-outer-surface) infill to reduce rotary throttling on 5-axis machines:
+/// 1. Blends toward the layer length-weighted average orientation (`layer_mean_axis`) with
+///    progressive wall-depth fade (`InnerWall`) and SDF-depth ramp (buried `SolidInfill`/`GapFill`).
+///    Outer walls, exposed outer-surface solid infill (first layer, top/bottom skins, outermost
+///    conformal skin, `uses_surface_normal` paths), bridges, and wave overhangs are untouched.
+/// 2. Runs a projected geodesic "taut string" smoothing pass inside the safe deviation cones
+///    bounded by `mcfg.orientation_relaxation_max_dev_deg`, the active tool's slope clearance,
+///    and the bed-safe tilt envelope.
+/// 3. Snaps near-planar chains to a single constant feasible axis when possible.
+#[allow(clippy::too_many_arguments)]
+fn relax_chain_nozzle_orientations(
+    chain: &mut WorkingChain,
+    is_first_layer: bool,
+    layer_mean_axis: Vec3,
+    bed_basis: BedUpBasis,
+    h_bed_zero: f32,
+    tool: Option<&crate::config::ToolConfig>,
+    mcfg: &MachineKinematicsConfig,
+    max_tilt_deg: f32,
+) {
+    if !mcfg.relax_infill_orientation
+        || chain.pts.is_empty()
+        || mcfg.orientation_relaxation_strength <= 1.0e-4
+        || mcfg.orientation_relaxation_max_dev_deg <= 1.0e-3
+    {
+        return;
+    }
+    if !matches!(
+        chain.base_kind,
+        PlannedMoveKind::InnerWall
+            | PlannedMoveKind::SolidInfill
+            | PlannedMoveKind::GapFill
+            | PlannedMoveKind::SparseInfill
+    ) {
+        return;
+    }
+
+    let n = chain.pts.len();
+    let up = bed_basis.up_bed;
+    let strength = mcfg.orientation_relaxation_strength.clamp(0.0, 1.0);
+    let (ax_deg, ay_deg) = tool
+        .map(|t| t.max_layer_slope_xy_deg())
+        .unwrap_or((35.0, 35.0));
+    let tool_safe_dev_deg = 0.75 * ax_deg.min(ay_deg);
+    let base_max_dev_deg = mcfg
+        .orientation_relaxation_max_dev_deg
+        .clamp(0.0, 45.0)
+        .min(tool_safe_dev_deg);
+    let max_tilt_rad = max_tilt_deg.clamp(0.0, 120.0).to_radians();
+
+    let mut orig = Vec::with_capacity(n);
+    let mut weights = Vec::with_capacity(n);
+    let mut max_dev_rad = Vec::with_capacity(n);
+    let mut bed_safe_rad = Vec::with_capacity(n);
+    let mut any_active = false;
+
+    for pt in &chain.pts {
+        let orig_ax = pt.nozzle_bed.try_normalize().unwrap_or(up);
+        let h = pt.height_mm.max(0.05);
+        let w = match chain.base_kind {
+            PlannedMoveKind::InnerWall => {
+                if is_first_layer
+                    || pt.uses_surface_normal
+                    || (pt.sdf_mm < -1.0e-5 && pt.sdf_mm >= -1.25 * h)
+                {
+                    0.0
+                } else {
+                    let k = chain.wall_index.max(1) as f32;
+                    (k / (k + 1.5)) * strength
+                }
+            }
+            PlannedMoveKind::SolidInfill | PlannedMoveKind::GapFill => {
+                if is_first_layer || pt.uses_surface_normal || pt.sdf_mm >= -1.25 * h {
+                    0.0
+                } else {
+                    let depth_t = ((-pt.sdf_mm - 1.25 * h) / (1.5 * h)).clamp(0.0, 1.0);
+                    let smooth_t = depth_t * depth_t * (3.0 - 2.0 * depth_t);
+                    0.85 * smooth_t * strength
+                }
+            }
+            PlannedMoveKind::SparseInfill => strength,
+            _ => 0.0,
+        };
+        let rem_deg = (tool_safe_dev_deg - pt.tool_iso_angle_deg).max(0.0);
+        let dev_rad = (base_max_dev_deg.min(rem_deg) * w).to_radians();
+        let h_above_bed = (bed_basis.project_uvh(pt.pos_bed).2 - h_bed_zero).max(0.0);
+        let safe_rad = tool
+            .map(|t| t.max_bed_safe_tilt_rad(h_above_bed, max_tilt_rad))
+            .unwrap_or(max_tilt_rad);
+
+        if w > 1.0e-4 && dev_rad > 1.0e-5 {
+            any_active = true;
+        }
+        orig.push(orig_ax);
+        weights.push(w);
+        max_dev_rad.push(dev_rad);
+        bed_safe_rad.push(safe_rad);
+    }
+
+    if !any_active {
+        return;
+    }
+
+    let project_feasible = |v: Vec3, i: usize| -> Vec3 {
+        let v1 = clamp_vec_to_cone(v, orig[i], max_dev_rad[i]);
+        clamp_vec_to_cone(v1, up, bed_safe_rad[i])
+    };
+
+    // Step A — Mean-Orientation Blend
+    let mean_axis = layer_mean_axis.try_normalize().unwrap_or(up);
+    let mut cur: Vec<Vec3> = (0..n)
+        .map(|i| {
+            if weights[i] <= 1.0e-4 || max_dev_rad[i] <= 1.0e-5 {
+                orig[i]
+            } else {
+                project_feasible(slerp_unit_vec3(orig[i], mean_axis, weights[i], up), i)
+            }
+        })
+        .collect();
+
+    // Step B — Projected Geodesic Taut-String Pass
+    let seg_lens: Vec<f32> = (0..n)
+        .map(|i| {
+            (chain.pts[(i + 1) % n].pos_bed - chain.pts[i].pos_bed)
+                .length()
+                .max(0.05)
+        })
+        .collect();
+    let mut next = vec![up; n];
+    const TAUT_ITERS: usize = 12;
+    for _ in 0..TAUT_ITERS {
+        for i in 0..n {
+            if weights[i] <= 1.0e-4 || max_dev_rad[i] <= 1.0e-5 {
+                next[i] = orig[i];
+                continue;
+            }
+            let cand = if n == 1 {
+                cur[0]
+            } else if !chain.is_closed && i == 0 {
+                slerp_unit_vec3(cur[0], cur[1], 0.5, up)
+            } else if !chain.is_closed && i == n - 1 {
+                slerp_unit_vec3(cur[n - 1], cur[n - 2], 0.5, up)
+            } else {
+                let prev_idx = (i + n - 1) % n;
+                let next_idx = (i + 1) % n;
+                let w_prev = 1.0 / seg_lens[prev_idx];
+                let w_next = 1.0 / seg_lens[i];
+                (cur[prev_idx] * w_prev + cur[next_idx] * w_next)
+                    .try_normalize()
+                    .unwrap_or(cur[i])
+            };
+            next[i] = project_feasible(cand, i);
+        }
+        std::mem::swap(&mut cur, &mut next);
+    }
+
+    // Step C — Constant-Axis Snap for Near-Planar Chains
+    if weights.iter().all(|&w| w > 1.0e-4) {
+        let mut accum = Vec3::ZERO;
+        let last_edge = if chain.is_closed { n } else { n.saturating_sub(1) };
+        for i in 0..last_edge {
+            let len = seg_lens[i];
+            accum += cur[i] * len;
+            accum += cur[(i + 1) % n] * len;
+        }
+        let chain_mean = accum
+            .try_normalize()
+            .unwrap_or_else(|| cur.first().copied().unwrap_or(up));
+        let all_feasible = (0..n).all(|i| {
+            chain_mean.dot(orig[i]).clamp(-1.0, 1.0).acos() <= max_dev_rad[i] + 1.0e-5
+                && chain_mean.dot(up).clamp(-1.0, 1.0).acos() <= bed_safe_rad[i] + 1.0e-5
+        });
+        if all_feasible {
+            for v in &mut cur {
+                *v = chain_mean;
+            }
+        }
+    }
+
+    // Step D — Apply & Update `tool_iso_angle_deg`
+    for (pt, (&orig_ax, &new_ax)) in chain.pts.iter_mut().zip(orig.iter().zip(cur.iter())) {
+        let delta_deg = orig_ax.dot(new_ax).clamp(-1.0, 1.0).acos().to_degrees();
+        pt.nozzle_bed = new_ax;
+        if delta_deg > 1.0e-3 {
+            pt.tool_iso_angle_deg = (pt.tool_iso_angle_deg + delta_deg).min(90.0);
+        }
     }
 }
 
@@ -6098,13 +6359,52 @@ fn plan_and_emit_gcode_core(
                 tm.max_tilt_deg,
                 up_bed,
             );
+            chains.push(wc);
+        }
+
+        // Compute length-weighted mean nozzle orientation across the layer/branch
+        let mut layer_mean_accum = Vec3::ZERO;
+        for wc in &chains {
+            let n = wc.pts.len();
+            if n < 2 {
+                if let Some(p) = wc.pts.first() {
+                    layer_mean_accum += p.nozzle_bed.try_normalize().unwrap_or(up_bed);
+                }
+                continue;
+            }
+            let edge_count = if wc.is_closed { n } else { n - 1 };
+            for i in 0..edge_count {
+                let a = &wc.pts[i];
+                let b = &wc.pts[(i + 1) % n];
+                let seg_len = (b.pos_bed - a.pos_bed).length().max(1.0e-4);
+                let dir = (a.nozzle_bed + b.nozzle_bed)
+                    .try_normalize()
+                    .unwrap_or(up_bed);
+                layer_mean_accum += dir * seg_len;
+            }
+        }
+        let layer_mean_axis = layer_mean_accum.try_normalize().unwrap_or(up_bed);
+
+        for wc in &mut chains {
+            let tm = lookup_tool_for_slot(wc.filament_slot, wc.base_kind);
+            let chain_tool = lookup_tool_config(config, tm.id);
+            relax_chain_nozzle_orientations(
+                wc,
+                is_first_layer,
+                layer_mean_axis,
+                bed_basis,
+                h_bed_zero,
+                chain_tool,
+                &mcfg,
+                tm.max_tilt_deg,
+            );
             let nom_spd = if is_first_layer {
                 gcfg.first_layer_speed_mms
             } else {
                 gcfg.outer_wall_speed_mms
             };
             compensate_wall_geometry(
-                &mut wc,
+                wc,
                 tm.nozzle_diam_mm,
                 config.slicing.outer_wall_width.target_mm,
                 up_bed,
@@ -6112,7 +6412,6 @@ fn plan_and_emit_gcode_core(
                 nom_spd,
                 gcfg.enable_flat_nozzle_comp,
             );
-            chains.push(wc);
         }
         let approx_start_ref = if layer_ord == 0 {
             bed_origin_offset
@@ -12498,5 +12797,339 @@ mod tests {
             safe_z >= 9.65,
             "Expected inter-object safe_z >= 9.65 mm for bulky tilted tool, got {safe_z:.3} ({safe_z_line})"
         );
+    }
+
+    #[test]
+    fn test_orientation_relaxation_locks_near_planar_infill_fades_inner_walls_and_preserves_outer_surfaces() {
+        let make_ripple_path = |feature_kind: u8,
+                                wall_index: u32,
+                                y_mm: f32,
+                                z_mm: f32,
+                                sdf_mm: f32,
+                                base_tilt_deg: f32,
+                                ripple_deg: f32,
+                                count: usize|
+         -> ExtrusionPath {
+            let mut pts = Vec::with_capacity(count);
+            for i in 0..count {
+                let u = i as f32 / (count - 1).max(1) as f32;
+                let x = -20.0 + 40.0 * u;
+                let tilt_deg = base_tilt_deg + ripple_deg * (u * std::f32::consts::TAU * 2.0).sin();
+                let rad = tilt_deg.to_radians();
+                pts.push(ToolpathPoint {
+                    x,
+                    y: y_mm,
+                    z: z_mm,
+                    nx: rad.sin(),
+                    ny: 0.0,
+                    nz: rad.cos(),
+                    width_mm: 0.42,
+                    height_mm: 0.20,
+                    tool_iso_angle_deg: 0.0,
+                    uses_surface_normal: false,
+                    sdf_mm,
+                });
+            }
+            ExtrusionPath {
+                feature_kind,
+                wall_index,
+                filament_slot: 0,
+                is_closed: false,
+                total_length_mm: 40.0,
+                mean_width_mm: 0.42,
+                points: pts,
+            }
+        };
+
+        let angular_spread_deg = |segs: &[PlannedSegment], kind: PlannedMoveKind, y_match: f32| -> f32 {
+            let axes: Vec<Vec3> = segs
+                .iter()
+                .filter(|s| s.kind == kind && (s.p0_bed.y - y_match).abs() < 0.5)
+                .flat_map(|s| [s.nozzle_bed_0, s.nozzle_bed_1])
+                .collect();
+            assert!(!axes.is_empty(), "Expected segments for {kind:?} at y={y_match}");
+            let mean = axes
+                .iter()
+                .copied()
+                .fold(Vec3::ZERO, |acc, v| acc + v)
+                .try_normalize()
+                .unwrap_or(Vec3::Z);
+            axes.iter()
+                .map(|a| a.dot(mean).clamp(-1.0, 1.0).acos().to_degrees())
+                .fold(0.0_f32, f32::max)
+        };
+
+        let collect_axes = |segs: &[PlannedSegment], kind: PlannedMoveKind, y_match: f32| -> Vec<Vec3> {
+            segs.iter()
+                .filter(|s| s.kind == kind && (s.p0_bed.y - y_match).abs() < 0.5)
+                .flat_map(|s| [s.nozzle_bed_0, s.nozzle_bed_1])
+                .collect()
+        };
+
+        // --- Subtest A: Near-planar 20 deg tilted layer with +-5 deg ripple (Layer 1 above base Layer 0) ---
+        let layer0 = LayerToolpaths {
+            layer_index: 0,
+            branch_id: 0,
+            isovalue: 0.2,
+            paths: vec![make_ripple_path(0, 0, -25.0, 0.2, -0.2, 20.0, 0.0, 4)],
+        };
+        let layer1 = LayerToolpaths {
+            layer_index: 1,
+            branch_id: 0,
+            isovalue: 5.0,
+            paths: vec![
+                make_ripple_path(0, 0, -12.0, 5.0, -0.20, 20.0, 5.0, 21), // OuterWall
+                make_ripple_path(1, 1, -8.0, 5.0, -0.63, 20.0, 5.0, 21),  // InnerWall 1
+                make_ripple_path(1, 3, -4.0, 5.0, -1.47, 20.0, 5.0, 21),  // InnerWall 3
+                make_ripple_path(2, 0, 0.0, 5.0, -0.10, 20.0, 5.0, 21),   // Outer-surface SolidInfill
+                make_ripple_path(2, 1, 4.0, 5.0, -1.00, 20.0, 5.0, 21),   // Buried SolidInfill
+                make_ripple_path(4, 0, 8.0, 5.0, -2.00, 20.0, 5.0, 21),   // SparseInfill
+            ],
+        };
+        let raw_a = ObjectToolpathsResult {
+            valid: true,
+            total_path_count: 7,
+            outer_wall_count: 2,
+            inner_wall_count: 2,
+            solid_infill_count: 2,
+            sparse_infill_count: 1,
+            bridge_count: 0,
+            wave_overhang_count: 0,
+            support_count: 0,
+            support_interface_count: 0,
+            layers: vec![layer0, layer1],
+        };
+
+        let mut cfg = SlicerConfig::default();
+        cfg.gcode.enable_auto_brim = false;
+        cfg.gcode.brim_width_mm = 0.0;
+        cfg.gcode.wipe_length_mm = 0.0;
+        cfg.gcode.pre_retract_taper_mm = 0.0;
+        cfg.gcode.z_hop_mm = 0.0;
+        cfg.gcode.gcode_origin_at_bed_center = true;
+        cfg.gcode.sparse_infill_speed_mms = 120.0;
+        cfg.machine.kinematics_mode = FiveAxisKinematicsMode::FiveAxisTiltingBedAB;
+        cfg.machine.bed_tilt_rate_model = crate::config::BedTiltRateModel::DirectAngular;
+        cfg.machine.a_min_deg = -45.0;
+        cfg.machine.a_max_deg = 45.0;
+        cfg.machine.b_min_deg = -45.0;
+        cfg.machine.b_max_deg = 45.0;
+        cfg.machine.max_b_speed_deg_s = 15.0;
+        cfg.machine.orientation_smoothing_window_mm = 0.0;
+        cfg.tools[0].max_angle_from_bed_normal_deg = 50.0;
+
+        cfg.machine.relax_infill_orientation = true;
+        let res_on = plan_and_emit_gcode_for_object("RelaxOn", 1, &raw_a, Transform::IDENTITY, &cfg);
+        cfg.machine.relax_infill_orientation = false;
+        let res_off = plan_and_emit_gcode_for_object("RelaxOff", 2, &raw_a, Transform::IDENTITY, &cfg);
+
+        let segs_on = &res_on.layers[1].segments;
+        let segs_off = &res_off.layers[1].segments;
+
+        // 1. OuterWall is completely untouched
+        let ow_on = collect_axes(segs_on, PlannedMoveKind::OuterWall, -12.0);
+        let ow_off = collect_axes(segs_off, PlannedMoveKind::OuterWall, -12.0);
+        assert_eq!(ow_on.len(), ow_off.len());
+        for (a, b) in ow_on.iter().zip(ow_off.iter()) {
+            assert!(
+                a.dot(*b).clamp(-1.0, 1.0).acos().to_degrees() < 0.05,
+                "OuterWall orientation changed under relaxation"
+            );
+        }
+
+        // 2. Outer-surface SolidInfill (sdf_mm = -0.10) is completely untouched
+        let top_si_on = collect_axes(segs_on, PlannedMoveKind::SolidInfill, 0.0);
+        let top_si_off = collect_axes(segs_off, PlannedMoveKind::SolidInfill, 0.0);
+        assert_eq!(top_si_on.len(), top_si_off.len());
+        for (a, b) in top_si_on.iter().zip(top_si_off.iter()) {
+            assert!(
+                a.dot(*b).clamp(-1.0, 1.0).acos().to_degrees() < 0.05,
+                "Outer-surface SolidInfill orientation changed under relaxation"
+            );
+        }
+
+        // 3. Buried SolidInfill (sdf_mm = -1.00) flattens dramatically
+        let buried_spread_on = angular_spread_deg(segs_on, PlannedMoveKind::SolidInfill, 4.0);
+        let buried_spread_off = angular_spread_deg(segs_off, PlannedMoveKind::SolidInfill, 4.0);
+        assert!(
+            buried_spread_on < 0.5 && buried_spread_on < buried_spread_off * 0.2,
+            "Expected buried SolidInfill spread to collapse: on={buried_spread_on:.3}, off={buried_spread_off:.3}"
+        );
+
+        // 4. InnerWall fades monotonically with depth: wall 3 < wall 1 < outer wall
+        let spread_ow = angular_spread_deg(segs_on, PlannedMoveKind::OuterWall, -12.0);
+        let spread_iw1 = angular_spread_deg(segs_on, PlannedMoveKind::InnerWall, -8.0);
+        let spread_iw3 = angular_spread_deg(segs_on, PlannedMoveKind::InnerWall, -4.0);
+        assert!(
+            spread_iw3 < spread_iw1 && spread_iw1 < spread_ow,
+            "Expected monotonic fade: wall3={spread_iw3:.3} < wall1={spread_iw1:.3} < outer={spread_ow:.3}"
+        );
+
+        // 5. SparseInfill locks to constant axis (< 0.1 deg spread) and prints faster than unrelaxed
+        let sparse_spread_on = angular_spread_deg(segs_on, PlannedMoveKind::SparseInfill, 8.0);
+        assert!(
+            sparse_spread_on < 0.1,
+            "Expected near-planar SparseInfill to lock constant, got spread={sparse_spread_on:.3} deg"
+        );
+        let mean_spd = |segs: &[PlannedSegment]| -> f32 {
+            let v: Vec<f32> = segs
+                .iter()
+                .filter(|s| s.kind == PlannedMoveKind::SparseInfill)
+                .map(|s| s.nominal_speed_mms)
+                .collect();
+            v.iter().sum::<f32>() / v.len().max(1) as f32
+        };
+        assert!(
+            mean_spd(segs_on) > mean_spd(segs_off),
+            "Expected relaxed SparseInfill to run faster: on={:.1}, off={:.1}",
+            mean_spd(segs_on),
+            mean_spd(segs_off)
+        );
+
+        // --- Subtest B: Strongly curved dome (-35..+35 deg) SparseInfill: taut-string + bounds ---
+        let count_b = 29usize;
+        let mut dome_pts = Vec::with_capacity(count_b);
+        for i in 0..count_b {
+            let u = i as f32 / (count_b - 1) as f32;
+            let x = -28.0 + 56.0 * u;
+            let tilt_deg = -35.0 + 70.0 * u;
+            let rad = tilt_deg.to_radians();
+            dome_pts.push(ToolpathPoint {
+                x,
+                y: 0.0,
+                z: 10.0,
+                nx: rad.sin(),
+                ny: 0.0,
+                nz: rad.cos(),
+                width_mm: 0.42,
+                height_mm: 0.20,
+                tool_iso_angle_deg: 0.0,
+                uses_surface_normal: false,
+                sdf_mm: -2.0,
+            });
+        }
+        let raw_b = ObjectToolpathsResult {
+            valid: true,
+            total_path_count: 1,
+            outer_wall_count: 0,
+            inner_wall_count: 0,
+            solid_infill_count: 0,
+            sparse_infill_count: 1,
+            bridge_count: 0,
+            wave_overhang_count: 0,
+            support_count: 0,
+            support_interface_count: 0,
+            layers: vec![LayerToolpaths {
+                layer_index: 0,
+                branch_id: 0,
+                isovalue: 10.0,
+                paths: vec![ExtrusionPath {
+                    feature_kind: 4,
+                    wall_index: 0,
+                    filament_slot: 0,
+                    is_closed: false,
+                    total_length_mm: 56.0,
+                    mean_width_mm: 0.42,
+                    points: dome_pts,
+                }],
+            }],
+        };
+
+        let mut cfg_b = cfg.clone();
+        cfg_b.machine.orientation_relaxation_max_dev_deg = 12.0;
+        cfg_b.machine.relax_infill_orientation = true;
+        let dome_on = plan_and_emit_gcode_for_object("DomeOn", 3, &raw_b, Transform::IDENTITY, &cfg_b);
+        cfg_b.machine.relax_infill_orientation = false;
+        let dome_off = plan_and_emit_gcode_for_object("DomeOff", 4, &raw_b, Transform::IDENTITY, &cfg_b);
+
+        let total_ang_travel = |segs: &[PlannedSegment]| -> f32 {
+            segs.iter()
+                .filter(|s| s.kind == PlannedMoveKind::SparseInfill)
+                .map(|s| s.nozzle_bed_0.dot(s.nozzle_bed_1).clamp(-1.0, 1.0).acos().to_degrees())
+                .sum()
+        };
+        let trav_on = total_ang_travel(&dome_on.layers[0].segments);
+        let trav_off = total_ang_travel(&dome_off.layers[0].segments);
+        assert!(
+            trav_on < trav_off * 0.75,
+            "Expected taut-string relaxation to reduce curved dome angular travel: on={trav_on:.2}, off={trav_off:.2}"
+        );
+
+        let dome_segs_on: Vec<&PlannedSegment> = dome_on.layers[0]
+            .segments
+            .iter()
+            .filter(|s| s.kind == PlannedMoveKind::SparseInfill)
+            .collect();
+        let dome_segs_off: Vec<&PlannedSegment> = dome_off.layers[0]
+            .segments
+            .iter()
+            .filter(|s| s.kind == PlannedMoveKind::SparseInfill)
+            .collect();
+        assert!(
+            dome_segs_on.len() <= dome_segs_off.len(),
+            "Expected relaxed dome to need no more rotary subdivision than unrelaxed: on={}, off={}",
+            dome_segs_on.len(),
+            dome_segs_off.len()
+        );
+        let orig_dome_axis = |x: f32| -> Vec3 {
+            let u = ((x + 28.0) / 56.0).clamp(0.0, 1.0);
+            let rad = (-35.0 + 70.0 * u).to_radians();
+            Vec3::new(rad.sin(), 0.0, rad.cos())
+        };
+        let mut max_iso_seen = 0.0_f32;
+        for a in &dome_segs_on {
+            let orig0 = orig_dome_axis(a.p0_bed.x);
+            let orig1 = orig_dome_axis(a.p1_bed.x);
+            let dev0 = a.nozzle_bed_0.dot(orig0).clamp(-1.0, 1.0).acos().to_degrees();
+            let dev1 = a.nozzle_bed_1.dot(orig1).clamp(-1.0, 1.0).acos().to_degrees();
+            assert!(
+                dev0 <= 12.05 && dev1 <= 12.05,
+                "Relaxed dome vertex exceeded max_dev_deg=12: dev0={dev0:.2} (x={:.2}), dev1={dev1:.2} (x={:.2})",
+                a.p0_bed.x,
+                a.p1_bed.x
+            );
+            max_iso_seen = max_iso_seen.max(a.tool_iso_angle_deg);
+        }
+        assert!(
+            max_iso_seen > 1.0,
+            "Expected tool_iso_angle_deg to reflect relaxation deviation, got max={max_iso_seen:.3}"
+        );
+
+        // Bulky tool at low height (z = 2.0 mm): bed-safe tilt bound must hold on relaxed vertices
+        let mut bulky_cfg = cfg_b.clone();
+        bulky_cfg.machine.relax_infill_orientation = true;
+        bulky_cfg.tools[0].max_angle_from_bed_normal_deg = 60.0;
+        bulky_cfg.tools[0].clearance_profile_xz = vec![
+            crate::config::ClearancePointXZ::new(0.5, 0.0),
+            crate::config::ClearancePointXZ::new(25.0, 12.0),
+        ];
+        let mut low_raw = raw_b.clone();
+        low_raw.layers[0].isovalue = 2.0;
+        for pt in &mut low_raw.layers[0].paths[0].points {
+            pt.z = 2.0;
+        }
+        let low_res = plan_and_emit_gcode_for_object(
+            "LowBulky",
+            5,
+            &low_raw,
+            Transform::IDENTITY,
+            &bulky_cfg,
+        );
+        let bound_deg = bulky_cfg.tools[0]
+            .max_bed_safe_tilt_rad(2.0, 60.0_f32.to_radians())
+            .to_degrees();
+        for s in low_res.layers[0]
+            .segments
+            .iter()
+            .filter(|s| s.kind == PlannedMoveKind::SparseInfill)
+        {
+            for ax in [s.nozzle_bed_0, s.nozzle_bed_1] {
+                let tilt = ax.dot(Vec3::Z).clamp(-1.0, 1.0).acos().to_degrees();
+                assert!(
+                    tilt <= bound_deg + 0.1,
+                    "Relaxed low bulky vertex exceeded bed-safe tilt: {tilt:.2} > {bound_deg:.2}"
+                );
+            }
+        }
     }
 }

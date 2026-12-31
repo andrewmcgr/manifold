@@ -2294,6 +2294,14 @@ impl MaxwellCouplingConfig {
     }
 }
 
+const fn default_orientation_relaxation_strength() -> f32 {
+    1.0
+}
+
+const fn default_orientation_relaxation_max_dev_deg() -> f32 {
+    18.0
+}
+
 /// Multi-axis machine kinematics state in bed coordinates (6-axis robot arm nozzle
 /// orientation & 5-axis tilting build plate gravity orientation).
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -2345,6 +2353,17 @@ pub struct MachineKinematicsConfig {
     pub c_accel_deg_s2: f32,
     /// Arc-length smoothing window (mm) applied to toolpath nozzle axes before 5-axis IK.
     pub orientation_smoothing_window_mm: f32,
+    /// Relax nozzle-to-isosurface orientation matching on inner walls and internal
+    /// (non-outer-surface) infill to reduce rotary throttling on 5-axis machines.
+    #[serde(default = "default_true_bool_cfg")]
+    pub relax_infill_orientation: bool,
+    /// Relaxation strength in `[0.0, 1.0]` scaling mean-orientation blend and taut-string slack.
+    #[serde(default = "default_orientation_relaxation_strength")]
+    pub orientation_relaxation_strength: f32,
+    /// Upper cap (degrees) on angular deviation from the solved local nozzle axis when relaxing.
+    /// Always further bounded by the active tool's clearance slope limit and bed-safe tilt envelope.
+    #[serde(default = "default_orientation_relaxation_max_dev_deg")]
+    pub orientation_relaxation_max_dev_deg: f32,
     /// Whether the physical rotary axes tilt the build plate relative to world gravity,
     /// dynamically rotating `gravity_direction_bed` with `(A, B)` or `(B, C)` per AGENTS.md Rule 2.
     pub bed_tilts_with_b: bool,
@@ -2384,6 +2403,9 @@ impl Default for MachineKinematicsConfig {
             b_accel_deg_s2: 300.0,
             c_accel_deg_s2: 600.0,
             orientation_smoothing_window_mm: 2.5,
+            relax_infill_orientation: true,
+            orientation_relaxation_strength: 1.0,
+            orientation_relaxation_max_dev_deg: 18.0,
             bed_tilts_with_b: true,
             bed_tilt_rate_model: BedTiltRateModel::DirectAngular,
             maxwell_coupling: MaxwellCouplingConfig::default(),
@@ -2424,6 +2446,10 @@ impl MachineKinematicsConfig {
         self.c_accel_deg_s2 = self.c_accel_deg_s2.clamp(10.0, 40000.0);
         self.orientation_smoothing_window_mm =
             self.orientation_smoothing_window_mm.clamp(0.0, 25.0);
+        self.orientation_relaxation_strength =
+            self.orientation_relaxation_strength.clamp(0.0, 1.0);
+        self.orientation_relaxation_max_dev_deg =
+            self.orientation_relaxation_max_dev_deg.clamp(0.0, 45.0);
         self.maxwell_coupling.sanitize();
     }
 
@@ -5439,6 +5465,15 @@ pub const PARAMETER_DOCS: &[ParameterDoc] = &[
         details: "Couples rotary motion into the velocity lookahead planner so volumetric extrusion rate `Q`, dynamic Pressure Advance (`M572`), and melt-zone pressure compensation accurately reflect rotary-limited slowdowns.",
     },
     ParameterDoc {
+        key: "machine.orientation_relaxation",
+        category: "Machine Tools & Multi-Axis Kinematics",
+        title: "Infill & Inner-Wall Orientation Relaxation",
+        units: "bool / % / deg (°)",
+        default_value: "On / 100% / 18°",
+        summary: "Blends inner walls and internal (non-outer-surface) infill toward the layer average orientation, then applies a projected geodesic taut-string pass to minimize rotary motion.",
+        details: "Outer walls, exposed outer-surface solid infill (first layer, top/bottom skins, outermost conformal skin, and surface-normal-oriented paths), bridges, and wave overhangs are never relaxed. Inner walls fade inward progressively with `wall_index`, buried solid infill ramps in past `1.25×` layer height depth, and every relaxed vertex stays within both the active tool's clearance slope budget and the bed-safe tilt envelope.",
+    },
+    ParameterDoc {
         key: "machine.maxwell_coupling",
         category: "Machine Tools & Multi-Axis Kinematics",
         title: "3-Point Maxwell Tilting Bed Limits",
@@ -6077,5 +6112,34 @@ mod tests {
             mcfg.clamp_ab_to_maxwell_limits(Vec3::new(0.0, 0.0, 220.0), 10.0, 10.0);
         assert!(flags4.z_stroke_unreachable);
         assert_eq!((a4, b4), (0.0, 0.0));
+    }
+
+    #[test]
+    fn test_orientation_relaxation_defaults_and_sanitize() {
+        let mcfg = MachineKinematicsConfig::default();
+        assert!(mcfg.relax_infill_orientation);
+        assert!((mcfg.orientation_relaxation_strength - 1.0).abs() < 1.0e-5);
+        assert!((mcfg.orientation_relaxation_max_dev_deg - 18.0).abs() < 1.0e-5);
+
+        // Backward-compatible serde deserialization when fields are absent
+        let decoded: MachineKinematicsConfig = serde_json::from_str("{}").unwrap();
+        assert!(decoded.relax_infill_orientation);
+        assert!((decoded.orientation_relaxation_strength - 1.0).abs() < 1.0e-5);
+        assert!((decoded.orientation_relaxation_max_dev_deg - 18.0).abs() < 1.0e-5);
+
+        let mut clamped = MachineKinematicsConfig {
+            orientation_relaxation_strength: 2.5,
+            orientation_relaxation_max_dev_deg: 90.0,
+            ..Default::default()
+        };
+        clamped.sanitize();
+        assert!((clamped.orientation_relaxation_strength - 1.0).abs() < 1.0e-5);
+        assert!((clamped.orientation_relaxation_max_dev_deg - 45.0).abs() < 1.0e-5);
+
+        clamped.orientation_relaxation_strength = -0.5;
+        clamped.orientation_relaxation_max_dev_deg = -10.0;
+        clamped.sanitize();
+        assert_eq!(clamped.orientation_relaxation_strength, 0.0);
+        assert_eq!(clamped.orientation_relaxation_max_dev_deg, 0.0);
     }
 }
