@@ -184,6 +184,8 @@ pub enum ToolpathColorMode {
     ByLayerHeight,
     /// Colors each segment by its planned kinematic feedrate speed $v$ (`mm/s`).
     BySpeed,
+    /// Colors each segment by the primary kinematic or process factor that limited its speed.
+    BySpeedLimiter,
     /// Colors each segment by its signed tangential acceleration $a$ (`mm/s²`).
     ByAcceleration,
     /// Colors each segment by its actual volumetric flow rate $Q_{\text{actual}}$ (`mm³/s`).
@@ -207,13 +209,14 @@ pub enum ToolpathColorMode {
 }
 
 impl ToolpathColorMode {
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 15] = [
         Self::ByFeatureType,
         Self::ByToolOrFilament,
         Self::ByOpticalComposite,
         Self::ByLineWidth,
         Self::ByLayerHeight,
         Self::BySpeed,
+        Self::BySpeedLimiter,
         Self::ByAcceleration,
         Self::ByVolumetricFlow,
         Self::ByExtrusionMultiplier,
@@ -234,6 +237,7 @@ impl ToolpathColorMode {
             Self::ByLineWidth => "Line Width W (mm)",
             Self::ByLayerHeight => "Layer Height H (mm)",
             Self::BySpeed => "Planned Speed v (mm/s)",
+            Self::BySpeedLimiter => "Speed Limiting Factor (Flow / Accel / Rotary / Maxwell / Target)",
             Self::ByAcceleration => "Acceleration a (mm/s²)",
             Self::ByVolumetricFlow => "Actual Volumetric Flow Q (mm³/s)",
             Self::ByExtrusionMultiplier => "Flow Multiplier M (Corner + Transient)",
@@ -253,6 +257,7 @@ impl ToolpathColorMode {
             Self::ByLineWidth => "Line Width W (mm)",
             Self::ByLayerHeight => "Layer Height H (mm)",
             Self::BySpeed => "Planned Speed v (mm/s)",
+            Self::BySpeedLimiter => "Speed Limiting Factor",
             Self::ByAcceleration => "Acceleration a (mm/s²)",
             Self::ByVolumetricFlow => "Volumetric Flow Q (mm³/s)",
             Self::ByExtrusionMultiplier => "Flow Multiplier M (×)",
@@ -3668,6 +3673,7 @@ fn clone_planned_without_gcode_text(
         max_tool_iso_angle_deg: p.max_tool_iso_angle_deg,
         min_sdf_mm: p.min_sdf_mm,
         max_sdf_mm: p.max_sdf_mm,
+        speed_limiter_time_s: p.speed_limiter_time_s,
         kinematics_limits: p.kinematics_limits.clone(),
     }
 }
@@ -4802,6 +4808,9 @@ fn compute_planned_segment_color(
                 let t = (seg.cruise_speed_mms - planned.min_speed_mms) / denom;
                 return high_contrast_parameter_ramp(t);
             }
+            if mode == ToolpathColorMode::BySpeedLimiter {
+                return seg.speed_limiter.color_srgba();
+            }
             return [0.28, 0.86, 0.98, 1.0]; // Cyan travel line
         }
         crate::gcode::PlannedMoveKind::ZHop => {
@@ -4852,6 +4861,7 @@ fn compute_planned_segment_color(
             let t = (seg.cruise_speed_mms - planned.min_speed_mms) / denom;
             high_contrast_parameter_ramp(t)
         }
+        ToolpathColorMode::BySpeedLimiter => seg.speed_limiter.color_srgba(),
         ToolpathColorMode::ByAcceleration => {
             let denom = (planned.max_accel_mms2 - planned.min_accel_mms2).max(1.0);
             let t = (seg.accel_mms2 - planned.min_accel_mms2) / denom;
@@ -5832,6 +5842,7 @@ fn compute_toolpath_point_color(
                 [0.24, 0.52, 0.92, 1.0] // Cool sapphire blue: Isosurface Normal (Interior / Other)
             }
         }
+        ToolpathColorMode::BySpeedLimiter => crate::gcode::SpeedLimiter::FeatureTarget.color_srgba(),
         ToolpathColorMode::ByNozzleSdf => sample_nozzle_sdf_rgba(
             sdf_mm,
             nozzle_sdf_reference_layer_height_mm(config),
@@ -11312,6 +11323,8 @@ mod tests {
                 sdf_mm_0: 0.0,
                 sdf_mm: 0.0,
                 sdf_mm_1: 0.0,
+                speed_limiter: crate::gcode::SpeedLimiter::FeatureTarget,
+                accel_limiter: crate::gcode::SpeedLimiter::FeatureTarget,
             }
         };
 
@@ -11408,6 +11421,7 @@ mod tests {
             max_tool_iso_angle_deg: 30.0,
             min_sdf_mm: -2.0,
             max_sdf_mm: 0.5,
+            speed_limiter_time_s: [0.0; crate::gcode::SpeedLimiter::COUNT],
             kinematics_limits: Default::default(),
         };
 
@@ -12645,6 +12659,8 @@ mod tests {
             sdf_mm_0: -0.5,
             sdf_mm: 0.0,
             sdf_mm_1: 0.5,
+            speed_limiter: crate::gcode::SpeedLimiter::FeatureTarget,
+            accel_limiter: crate::gcode::SpeedLimiter::FeatureTarget,
         };
         let mut seg_pos = Vec::new();
         let mut seg_nrm = Vec::new();
@@ -14705,6 +14721,7 @@ mod tests {
             max_tool_iso_angle_deg: 0.0,
             min_sdf_mm: 0.0,
             max_sdf_mm: 0.0,
+            speed_limiter_time_s: [0.0; crate::gcode::SpeedLimiter::COUNT],
             kinematics_limits: Default::default(),
         }
     }

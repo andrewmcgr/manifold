@@ -258,6 +258,90 @@ impl PlannedMoveKind {
     }
 }
 
+/// Primary kinematic or process factor that limited a `PlannedSegment`'s speed.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum SpeedLimiter {
+    /// Reached the configured feature speed (Outer/Inner Wall, Infill, Bridge, Travel, etc.).
+    #[default]
+    FeatureTarget = 0,
+    /// Capped by `first_layer_speed_mms`.
+    FirstLayer = 1,
+    /// Slowed down on a small closed wall perimeter (`< 18 mm`).
+    SmallPerimeter = 2,
+    /// Capped by `max_volumetric_flow_mm3s / A_bead`.
+    VolumetricFlow = 3,
+    /// Slowed down by tall/cantilevered lever-arm or curled-corner stability protection.
+    LeverArmOrCurl = 4,
+    /// Throttled by 5-axis rotary axis angular speed or acceleration (`A`/`B`/`C`).
+    RotaryAxis = 5,
+    /// Throttled by 3-point Maxwell tilting-bed Z-actuator speed, acceleration, or junction SCV.
+    MaxwellZ = 6,
+    /// Never reached nominal speed due to XY acceleration, short segment length, Klipper SCV corner braking, `minimum_cruise_ratio`, or stepper torque roll-off.
+    AccelOrCorner = 7,
+}
+
+impl SpeedLimiter {
+    pub const COUNT: usize = 8;
+    pub const ALL: [Self; Self::COUNT] = [
+        Self::FeatureTarget,
+        Self::FirstLayer,
+        Self::SmallPerimeter,
+        Self::VolumetricFlow,
+        Self::LeverArmOrCurl,
+        Self::RotaryAxis,
+        Self::MaxwellZ,
+        Self::AccelOrCorner,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::FeatureTarget => "Target Speed",
+            Self::FirstLayer => "First Layer Cap",
+            Self::SmallPerimeter => "Small Perimeter (<18 mm)",
+            Self::VolumetricFlow => "Volumetric Flow (Q_max)",
+            Self::LeverArmOrCurl => "Lever-Arm / Curl Limit",
+            Self::RotaryAxis => "5-Axis Rotary Limit",
+            Self::MaxwellZ => "Maxwell Z Actuator",
+            Self::AccelOrCorner => "Accel / Corner (SCV)",
+        }
+    }
+
+    pub const fn description(self) -> &'static str {
+        match self {
+            Self::FeatureTarget => {
+                "Reached configured feature speed (wall, infill, bridge, travel, etc.)"
+            }
+            Self::FirstLayer => "Capped by first-layer speed limit",
+            Self::SmallPerimeter => "Slowed down on a small closed wall perimeter (< 18 mm)",
+            Self::VolumetricFlow => "Capped by max volumetric flow (Q_max / bead cross-section)",
+            Self::LeverArmOrCurl => {
+                "Slowed down by tall/cantilevered lever-arm or curled-corner stability protection"
+            }
+            Self::RotaryAxis => "Throttled by 5-axis rotary axis angular speed or acceleration",
+            Self::MaxwellZ => {
+                "Throttled by 3-point Maxwell tilting-bed Z-actuator speed, acceleration, or junction SCV"
+            }
+            Self::AccelOrCorner => {
+                "Never reached nominal speed due to XY acceleration, short segments, corner SCV, cruise ratio, or torque roll-off"
+            }
+        }
+    }
+
+    pub const fn color_srgba(self) -> [f32; 4] {
+        match self {
+            Self::FeatureTarget => [0.18, 0.84, 0.44, 1.0],
+            Self::VolumetricFlow => [0.96, 0.24, 0.18, 1.0],
+            Self::AccelOrCorner => [0.98, 0.74, 0.14, 1.0],
+            Self::RotaryAxis => [0.66, 0.34, 0.98, 1.0],
+            Self::MaxwellZ => [0.96, 0.18, 0.66, 1.0],
+            Self::LeverArmOrCurl => [0.16, 0.78, 0.96, 1.0],
+            Self::SmallPerimeter => [0.24, 0.48, 0.96, 1.0],
+            Self::FirstLayer => [0.84, 0.68, 0.48, 1.0],
+        }
+    }
+}
+
 /// A single directed segment $\mathbf{p}_0 \to \mathbf{p}_1$ after geometric compensation,
 /// volumetric flow calculation, kinematic lookahead, and transient pressure tracking.
 #[derive(Clone, Debug)]
@@ -322,6 +406,10 @@ pub struct PlannedSegment {
     pub sdf_mm_0: f32,
     pub sdf_mm: f32,
     pub sdf_mm_1: f32,
+    /// Primary kinematic or process factor limiting this segment's speed.
+    pub speed_limiter: SpeedLimiter,
+    /// Subsystem that reduced `accel_mms2` below the feature baseline (`RotaryAxis` / `MaxwellZ`), if any.
+    pub(crate) accel_limiter: SpeedLimiter,
 }
 
 /// Planned segments for a single non-planar slicing layer $S_k$.
@@ -374,6 +462,8 @@ pub struct PlannedGcodeResult {
     pub max_tool_iso_angle_deg: f32,
     pub min_sdf_mm: f32,
     pub max_sdf_mm: f32,
+    /// Total extruding print time (s) attributed to each `SpeedLimiter` variant.
+    pub speed_limiter_time_s: [f32; SpeedLimiter::COUNT],
     pub kinematics_limits: FiveAxisKinematicsLimitReport,
 }
 
@@ -2637,15 +2727,24 @@ pub(crate) fn assign_five_axis_bc_postures_and_rotary_limits(
             let db = (seg.b1_deg - seg.b0_deg).abs();
             let dc = (seg.c1_deg - seg.c0_deg).abs();
             let mut t_req = 0.0f32;
+            let mut t_rot_only = 0.0f32;
+            let mut t_z_spd = 0.0f32;
             if db > 1.0e-4 || dc > 1.0e-4 {
-                t_req = (db / max_rot1_spd).max(dc / max_rot2_spd);
+                t_rot_only = (db / max_rot1_spd).max(dc / max_rot2_spd);
+                t_req = t_rot_only;
                 if db > 0.05 {
                     let a_b_lin = (max_rot1_acc * (seg.length_mm / db)).max(50.0);
-                    seg.accel_mms2 = seg.accel_mms2.min(a_b_lin);
+                    if a_b_lin < seg.accel_mms2 - 1.0e-3 {
+                        seg.accel_mms2 = a_b_lin;
+                        seg.accel_limiter = SpeedLimiter::RotaryAxis;
+                    }
                 }
                 if dc > 0.05 {
                     let a_c_lin = (max_rot2_acc * (seg.length_mm / dc)).max(50.0);
-                    seg.accel_mms2 = seg.accel_mms2.min(a_c_lin);
+                    if a_c_lin < seg.accel_mms2 - 1.0e-3 {
+                        seg.accel_mms2 = a_c_lin;
+                        seg.accel_limiter = SpeedLimiter::RotaryAxis;
+                    }
                 }
             }
 
@@ -2669,7 +2768,7 @@ pub(crate) fn assign_five_axis_bc_postures_and_rotary_limits(
                 limit_report.max_compound_tilt_deg =
                     limit_report.max_compound_tilt_deg.max(sol1.compound_tilt_deg);
 
-                let t_z_spd = max_abs_dz / max_z_spd;
+                t_z_spd = max_abs_dz / max_z_spd;
                 if t_z_spd > 1.0e-5 {
                     let v_z_cap = (seg.length_mm / t_z_spd).max(0.5);
                     if v_z_cap < seg.nominal_speed_mms - 1.0e-3 {
@@ -2681,6 +2780,7 @@ pub(crate) fn assign_five_axis_bc_postures_and_rotary_limits(
                     let a_z_lin = (max_z_acc * (seg.length_mm / max_abs_dz)).max(20.0);
                     if a_z_lin < seg.accel_mms2 - 1.0e-3 {
                         seg.accel_mms2 = a_z_lin;
+                        seg.accel_limiter = SpeedLimiter::MaxwellZ;
                         limit_report.z_accel_throttled_segments += 1;
                     }
                 }
@@ -2688,6 +2788,13 @@ pub(crate) fn assign_five_axis_bc_postures_and_rotary_limits(
 
             if t_req > 1.0e-5 {
                 let v_rot_cap = (seg.length_mm / t_req).max(0.5);
+                if v_rot_cap < seg.nominal_speed_mms - 1.0e-3 {
+                    seg.speed_limiter = if t_z_spd > t_rot_only + 1.0e-6 {
+                        SpeedLimiter::MaxwellZ
+                    } else {
+                        SpeedLimiter::RotaryAxis
+                    };
+                }
                 seg.nominal_speed_mms = seg.nominal_speed_mms.min(v_rot_cap);
                 seg.cruise_speed_mms = seg.cruise_speed_mms.min(seg.nominal_speed_mms);
                 seg.duration_s = seg
@@ -2846,6 +2953,7 @@ fn plan_velocity_lookahead(
 
     // 1. Initialize junction boundary speeds from Klipper SCV corner kinematics
     let mut junction_max = vec![0.0f32; n + 1];
+    let mut junction_maxwell_cause = vec![false; n + 1];
     junction_max[0] = 0.0;
     junction_max[n] = 0.0;
     let mut z_junction_throttled_count = 0usize;
@@ -2887,6 +2995,7 @@ fn plan_velocity_lookahead(
                 let v_z_junc = z_junc_scv / max_dm;
                 if v_z_junc < v_corner - 1.0e-3 {
                     v_corner = v_z_junc.max(0.5);
+                    junction_maxwell_cause[i] = true;
                     z_junction_throttled_count += 1;
                 }
             }
@@ -2905,6 +3014,11 @@ fn plan_velocity_lookahead(
             cfg.max_stepper_speed_mms,
             cfg.use_stepper_dynamics,
         );
+        if v_reach < junction_max[i + 1] && v_reach < segments[i].nominal_speed_mms - 1.0e-3 {
+            if junction_maxwell_cause[i] || segments[i].accel_limiter == SpeedLimiter::MaxwellZ {
+                junction_maxwell_cause[i + 1] = true;
+            }
+        }
         junction_max[i + 1] = junction_max[i + 1]
             .min(v_reach)
             .min(segments[i].nominal_speed_mms);
@@ -2917,6 +3031,10 @@ fn plan_velocity_lookahead(
             (v_out * v_out + 2.0 * segments[i].accel_mms2 * segments[i].length_mm).sqrt();
         if v_max_entry < junction_max[i] {
             junction_max[i] = v_max_entry;
+            if junction_maxwell_cause[i + 1] || segments[i].accel_limiter == SpeedLimiter::MaxwellZ
+            {
+                junction_maxwell_cause[i] = true;
+            }
         }
     }
 
@@ -2949,6 +3067,19 @@ fn plan_velocity_lookahead(
         seg.cruise_speed_mms = v_cruise;
         seg.exit_speed_mms = v1;
         seg.duration_s = (t_accel + t_cruise + t_decel).max(1.0e-4);
+
+        if v_cruise < seg.nominal_speed_mms - 0.5 {
+            seg.speed_limiter = if seg.accel_limiter == SpeedLimiter::MaxwellZ
+                || (junction_maxwell_cause[i] && v0 < seg.nominal_speed_mms - 0.5)
+                || (junction_maxwell_cause[i + 1] && v1 < seg.nominal_speed_mms - 0.5)
+            {
+                SpeedLimiter::MaxwellZ
+            } else if seg.accel_limiter == SpeedLimiter::RotaryAxis {
+                SpeedLimiter::RotaryAxis
+            } else {
+                SpeedLimiter::AccelOrCorner
+            };
+        }
 
         if maxwell_active {
             let v_peak = v_cruise.max(v0).max(v1);
@@ -4232,7 +4363,11 @@ fn apply_lever_arm_and_curl_slowdown(
         let accel_scale = (speed_scale * (1.0 - 0.30 * c_curl))
             .clamp((min_frac * 0.65).max(0.12), 1.0);
 
+        let prev_nom = seg.nominal_speed_mms;
         seg.nominal_speed_mms = (seg.nominal_speed_mms * speed_scale).max(5.0);
+        if seg.nominal_speed_mms < prev_nom - 1.0e-3 {
+            seg.speed_limiter = SpeedLimiter::LeverArmOrCurl;
+        }
         seg.entry_speed_mms = (seg.entry_speed_mms * speed_scale).max(5.0);
         seg.cruise_speed_mms = (seg.cruise_speed_mms * speed_scale).max(5.0);
         seg.exit_speed_mms = (seg.exit_speed_mms * speed_scale).max(5.0);
@@ -6013,6 +6148,7 @@ fn empty_planned_gcode_result() -> PlannedGcodeResult {
         min_sdf_mm: -2.0,
         max_sdf_mm: 0.5,
         kinematics_limits: Default::default(),
+        speed_limiter_time_s: [0.0; SpeedLimiter::COUNT],
     }
 }
 
@@ -6842,6 +6978,8 @@ fn plan_and_emit_gcode_core(
                             sdf_mm_0: 0.0,
                             sdf_mm: 0.0,
                             sdf_mm_1: 0.0,
+                            speed_limiter: SpeedLimiter::FeatureTarget,
+                            accel_limiter: SpeedLimiter::FeatureTarget,
                         });
                     }
 
@@ -6903,6 +7041,8 @@ fn plan_and_emit_gcode_core(
                                 sdf_mm_0: 0.0,
                                 sdf_mm: 0.0,
                                 sdf_mm_1: 0.0,
+                                speed_limiter: SpeedLimiter::FeatureTarget,
+                                accel_limiter: SpeedLimiter::FeatureTarget,
                             });
                             approach_start_bed = p_lift;
                             approach_retract_before = 0.0;
@@ -6946,6 +7086,8 @@ fn plan_and_emit_gcode_core(
                             sdf_mm_0: 0.0,
                             sdf_mm: 0.0,
                             sdf_mm_1: 0.0,
+                            speed_limiter: SpeedLimiter::FeatureTarget,
+                            accel_limiter: SpeedLimiter::FeatureTarget,
                         });
 
                         let drop_dist = (chain_start_bed - p_above).length().max(1.0e-4);
@@ -6987,6 +7129,8 @@ fn plan_and_emit_gcode_core(
                             sdf_mm_0: 0.0,
                             sdf_mm: 0.0,
                             sdf_mm_1: 0.0,
+                            speed_limiter: SpeedLimiter::FeatureTarget,
+                            accel_limiter: SpeedLimiter::FeatureTarget,
                         });
                     } else {
                         let direct_len = (chain_start_bed - post_tc_start_bed).length().max(1.0e-4);
@@ -7028,6 +7172,8 @@ fn plan_and_emit_gcode_core(
                             sdf_mm_0: 0.0,
                             sdf_mm: 0.0,
                             sdf_mm_1: 0.0,
+                            speed_limiter: SpeedLimiter::FeatureTarget,
+                            accel_limiter: SpeedLimiter::FeatureTarget,
                         });
                     }
                 } else if travel_dist > 1.0e-3 {
@@ -7164,6 +7310,8 @@ fn plan_and_emit_gcode_core(
                             sdf_mm_0: 0.0,
                             sdf_mm: 0.0,
                             sdf_mm_1: 0.0,
+                            speed_limiter: SpeedLimiter::FeatureTarget,
+                            accel_limiter: SpeedLimiter::FeatureTarget,
                         });
 
                         // 2. Elevated Travel Move
@@ -7206,6 +7354,8 @@ fn plan_and_emit_gcode_core(
                             sdf_mm_0: 0.0,
                             sdf_mm: 0.0,
                             sdf_mm_1: 0.0,
+                            speed_limiter: SpeedLimiter::FeatureTarget,
+                            accel_limiter: SpeedLimiter::FeatureTarget,
                         });
 
                         // 3. Z-Hop Drop (carries `unretract_after_mm` marker)
@@ -7247,6 +7397,8 @@ fn plan_and_emit_gcode_core(
                             sdf_mm_0: 0.0,
                             sdf_mm: 0.0,
                             sdf_mm_1: 0.0,
+                            speed_limiter: SpeedLimiter::FeatureTarget,
+                            accel_limiter: SpeedLimiter::FeatureTarget,
                         });
                     } else {
                         let r_len = if needs_retract {
@@ -7292,6 +7444,8 @@ fn plan_and_emit_gcode_core(
                             sdf_mm_0: 0.0,
                             sdf_mm: 0.0,
                             sdf_mm_1: 0.0,
+                            speed_limiter: SpeedLimiter::FeatureTarget,
+                            accel_limiter: SpeedLimiter::FeatureTarget,
                         });
                     }
                 }
@@ -7378,6 +7532,8 @@ fn plan_and_emit_gcode_core(
                         sdf_mm_0: 0.0,
                         sdf_mm: 0.0,
                         sdf_mm_1: 0.0,
+                        speed_limiter: SpeedLimiter::FeatureTarget,
+                        accel_limiter: SpeedLimiter::FeatureTarget,
                     });
                 }
 
@@ -7436,6 +7592,8 @@ fn plan_and_emit_gcode_core(
                         sdf_mm_0: 0.0,
                         sdf_mm: 0.0,
                         sdf_mm_1: 0.0,
+                        speed_limiter: SpeedLimiter::FeatureTarget,
+                        accel_limiter: SpeedLimiter::FeatureTarget,
                     });
                     let drop_dist = (chain_start_bed - p_above).length().max(1.0e-4);
                     layer_segments.push(PlannedSegment {
@@ -7476,6 +7634,8 @@ fn plan_and_emit_gcode_core(
                         sdf_mm_0: 0.0,
                         sdf_mm: 0.0,
                         sdf_mm_1: 0.0,
+                        speed_limiter: SpeedLimiter::FeatureTarget,
+                        accel_limiter: SpeedLimiter::FeatureTarget,
                     });
                 } else {
                     layer_segments.push(PlannedSegment {
@@ -7516,6 +7676,8 @@ fn plan_and_emit_gcode_core(
                         sdf_mm_0: 0.0,
                         sdf_mm: 0.0,
                         sdf_mm_1: 0.0,
+                        speed_limiter: SpeedLimiter::FeatureTarget,
+                        accel_limiter: SpeedLimiter::FeatureTarget,
                     });
                 }
             }
@@ -7591,7 +7753,21 @@ fn plan_and_emit_gcode_core(
                     PlannedMoveKind::ZHop => (gcfg.z_hop_speed_mms, gcfg.travel_accel_mms2),
                 };
 
+                let mut seg_limiter = SpeedLimiter::FeatureTarget;
+                if small_perim_speed_mult < 0.999
+                    && matches!(
+                        kind,
+                        PlannedMoveKind::OuterWall
+                            | PlannedMoveKind::ScarfSeam
+                            | PlannedMoveKind::InnerWall
+                    )
+                {
+                    seg_limiter = SpeedLimiter::SmallPerimeter;
+                }
                 let target_spd = if is_first_layer && kind.is_extruding() {
+                    if gcfg.first_layer_speed_mms < base_spd - 1.0e-3 {
+                        seg_limiter = SpeedLimiter::FirstLayer;
+                    }
                     base_spd.min(gcfg.first_layer_speed_mms)
                 } else {
                     base_spd
@@ -7659,6 +7835,9 @@ fn plan_and_emit_gcode_core(
 
                     // Volumetric speed limit v_clamped <= Q_max / A_bead
                     let v_vol_max = gcfg.max_volumetric_flow_mm3s / a_bead.max(1.0e-4);
+                    if v_vol_max < target_spd - 1.0e-3 {
+                        seg_limiter = SpeedLimiter::VolumetricFlow;
+                    }
                     let v_clamped = target_spd.min(v_vol_max).max(5.0);
                     let q_est = a_bead * v_clamped * rate_mult * m_feature;
                     let m_swell = chain_fluid.swell_volume_multiplier(q_est);
@@ -7719,6 +7898,8 @@ fn plan_and_emit_gcode_core(
                         sdf_mm_0: a.sdf_mm,
                         sdf_mm: 0.5 * (a.sdf_mm + b.sdf_mm),
                         sdf_mm_1: b.sdf_mm,
+                        speed_limiter: seg_limiter,
+                        accel_limiter: SpeedLimiter::FeatureTarget,
                     });
                 } else {
                     layer_segments.push(PlannedSegment {
@@ -7759,6 +7940,8 @@ fn plan_and_emit_gcode_core(
                         sdf_mm_0: a.sdf_mm,
                         sdf_mm: 0.5 * (a.sdf_mm + b.sdf_mm),
                         sdf_mm_1: b.sdf_mm,
+                        speed_limiter: seg_limiter,
+                        accel_limiter: SpeedLimiter::FeatureTarget,
                     });
                 }
             }
@@ -8063,6 +8246,8 @@ fn plan_and_emit_gcode_core(
                 sdf_mm_0: last_ext.sdf_mm_1,
                 sdf_mm: last_ext.sdf_mm_1,
                 sdf_mm_1: last_ext.sdf_mm_1,
+                speed_limiter: SpeedLimiter::FeatureTarget,
+                accel_limiter: SpeedLimiter::FeatureTarget,
             });
 
             last_layer.segments.push(PlannedSegment {
@@ -8103,6 +8288,8 @@ fn plan_and_emit_gcode_core(
                 sdf_mm_0: 0.0,
                 sdf_mm: 0.0,
                 sdf_mm_1: 0.0,
+                speed_limiter: SpeedLimiter::FeatureTarget,
+                accel_limiter: SpeedLimiter::FeatureTarget,
             });
         }
     }
@@ -8201,6 +8388,7 @@ fn plan_and_emit_gcode_core(
     let mut total_time_s_f64 = 0.0f64;
     let mut total_filament_mm_f64 = 0.0f64;
     let mut total_filament_grams_f64 = 0.0f64;
+    let mut speed_limiter_time_s = [0.0f32; SpeedLimiter::COUNT];
     let mut extruding_move_count = 0usize;
     let mut travel_move_count = 0usize;
     let mut retract_count = 0usize;
@@ -8727,6 +8915,7 @@ fn plan_and_emit_gcode_core(
                 let seg_vol_mm3 = (seg.delta_e_mm * filament_area_mm2) as f64;
                 total_filament_grams_f64 +=
                     seg_vol_mm3 * ((seg_density_g_cm3 * 0.001).max(0.0001) as f64);
+                speed_limiter_time_s[seg.speed_limiter as usize] += seg.duration_s;
 
                 min_speed = min_speed.min(seg.cruise_speed_mms);
                 max_speed = max_speed.max(seg.cruise_speed_mms);
@@ -9121,6 +9310,7 @@ fn plan_and_emit_gcode_core(
         min_sdf_mm: min_sdf,
         max_sdf_mm: max_sdf,
         kinematics_limits: limit_report,
+        speed_limiter_time_s,
     }
 }
 
@@ -9304,6 +9494,7 @@ pub fn combine_planned_objects_into_plate_result(
             min_sdf_mm: -2.0,
             max_sdf_mm: 0.5,
             kinematics_limits: Default::default(),
+        speed_limiter_time_s: [0.0; SpeedLimiter::COUNT],
         };
     }
 
@@ -9385,9 +9576,13 @@ pub fn combine_planned_objects_into_plate_result(
     let mut max_sdf = f32::NEG_INFINITY;
     let mut used_types: Vec<String> = Vec::new();
     let mut combined_limits = FiveAxisKinematicsLimitReport::default();
+    let mut combined_speed_limiter_time_s = [0.0f32; SpeedLimiter::COUNT];
 
     for (_, p, obj_tf) in planned_objects {
         combined_limits.merge(&p.kinematics_limits);
+        for k in 0..SpeedLimiter::COUNT {
+            combined_speed_limiter_time_s[k] += p.speed_limiter_time_s[k];
+        }
         total_layers_sum += p.layers.len();
         total_time_s += p.total_time_s;
         total_filament_mm += p.total_filament_mm;
@@ -9727,6 +9922,7 @@ pub fn combine_planned_objects_into_plate_result(
         min_sdf_mm: min_sdf,
         max_sdf_mm: max_sdf,
         kinematics_limits: combined_limits,
+        speed_limiter_time_s: combined_speed_limiter_time_s,
     }
 }
 
@@ -13239,5 +13435,299 @@ mod tests {
         assert!((model.pressure_advance_s(21.0, true, 0.05) - 0.028).abs() < 1.0e-4);
         // Disabled dynamic PA returns fallback
         assert!((model.pressure_advance_s(14.0, false, 0.05) - 0.05).abs() < 1.0e-4);
+    }
+
+    #[test]
+    fn test_speed_limiter_classification_across_bottlenecks() {
+        let make_line_raw = |pts: Vec<ToolpathPoint>,
+                             feature_kind: u8,
+                             is_closed: bool,
+                             layer_idx: u32,
+                             z: f32|
+         -> ObjectToolpathsResult {
+            ObjectToolpathsResult {
+                valid: true,
+                total_path_count: 1,
+                outer_wall_count: if feature_kind == 0 { 1 } else { 0 },
+                inner_wall_count: if feature_kind == 1 { 1 } else { 0 },
+                solid_infill_count: if feature_kind == 2 { 1 } else { 0 },
+                sparse_infill_count: if feature_kind == 4 { 1 } else { 0 },
+                bridge_count: 0,
+                wave_overhang_count: 0,
+                support_count: 0,
+                support_interface_count: 0,
+                layers: vec![LayerToolpaths {
+                    layer_index: layer_idx,
+                    branch_id: 0,
+                    isovalue: z,
+                    paths: vec![ExtrusionPath {
+                        feature_kind,
+                        wall_index: 0,
+                        filament_slot: 0,
+                        is_closed,
+                        total_length_mm: 40.0,
+                        mean_width_mm: 0.42,
+                        points: pts,
+                    }],
+                }],
+            }
+        };
+        let pt = |x: f32, y: f32, z: f32, nx: f32, ny: f32, nz: f32| ToolpathPoint {
+            x,
+            y,
+            z,
+            nx,
+            ny,
+            nz,
+            width_mm: 0.42,
+            height_mm: 0.20,
+            tool_iso_angle_deg: 0.0,
+            uses_surface_normal: false,
+            sdf_mm: 0.0,
+        };
+
+        // 1. Long straight segment at achievable speed -> FeatureTarget
+        let mut cfg = SlicerConfig::default();
+        cfg.gcode.enable_auto_brim = false;
+        cfg.gcode.brim_width_mm = 0.0;
+        cfg.gcode.wipe_length_mm = 0.0;
+        cfg.gcode.pre_retract_taper_mm = 0.0;
+        cfg.gcode.outer_wall_speed_mms = 60.0;
+        cfg.gcode.outer_wall_accel_mms2 = 5000.0;
+        cfg.gcode.max_volumetric_flow_mm3s = 30.0;
+        let long_raw = make_line_raw(
+            vec![
+                pt(-50.0, 0.0, 2.0, 0.0, 0.0, 1.0),
+                pt(50.0, 0.0, 2.0, 0.0, 0.0, 1.0),
+            ],
+            0,
+            false,
+            1,
+            2.0,
+        );
+        // Prepend layer 0 base so layer 1 is not first-layer capped
+        let mut two_layer = long_raw.clone();
+        two_layer.layers.insert(
+            0,
+            LayerToolpaths {
+                layer_index: 0,
+                branch_id: 0,
+                isovalue: 0.2,
+                paths: vec![ExtrusionPath {
+                    feature_kind: 0,
+                    wall_index: 0,
+                    filament_slot: 0,
+                    is_closed: false,
+                    total_length_mm: 100.0,
+                    mean_width_mm: 0.42,
+                    points: vec![
+                        pt(-50.0, 0.0, 0.2, 0.0, 0.0, 1.0),
+                        pt(50.0, 0.0, 0.2, 0.0, 0.0, 1.0),
+                    ],
+                }],
+            },
+        );
+        let res_ft = plan_and_emit_gcode_for_object("FT", 1, &two_layer, Transform::IDENTITY, &cfg);
+        assert!(res_ft.layers[0]
+            .segments
+            .iter()
+            .filter(|s| s.kind == PlannedMoveKind::OuterWall)
+            .any(|s| s.speed_limiter == SpeedLimiter::FirstLayer));
+        assert!(res_ft.layers[1]
+            .segments
+            .iter()
+            .filter(|s| s.kind == PlannedMoveKind::OuterWall)
+            .any(|s| s.speed_limiter == SpeedLimiter::FeatureTarget));
+        let sum_ft: f32 = res_ft.speed_limiter_time_s.iter().sum();
+        let ext_sum_ft: f32 = res_ft
+            .layers
+            .iter()
+            .flat_map(|l| &l.segments)
+            .filter(|s| s.kind.is_extruding() && s.delta_e_mm > 1.0e-6)
+            .map(|s| s.duration_s)
+            .sum();
+        assert!((sum_ft - ext_sum_ft).abs() < 1.0e-2, "sum={sum_ft}, ext={ext_sum_ft}");
+
+        // 2. Low max_volumetric_flow_mm3s -> VolumetricFlow
+        let mut cfg_flow = cfg.clone();
+        cfg_flow.gcode.outer_wall_speed_mms = 150.0;
+        cfg_flow.gcode.max_volumetric_flow_mm3s = 4.0;
+        let res_flow =
+            plan_and_emit_gcode_for_object("Flow", 2, &two_layer, Transform::IDENTITY, &cfg_flow);
+        assert!(res_flow.layers[1]
+            .segments
+            .iter()
+            .filter(|s| s.kind == PlannedMoveKind::OuterWall)
+            .all(|s| s.speed_limiter == SpeedLimiter::VolumetricFlow));
+        assert!(res_flow.speed_limiter_time_s[SpeedLimiter::VolumetricFlow as usize] > 0.0);
+
+        // 3. Low acceleration on short segment -> AccelOrCorner
+        let mut cfg_acc = cfg.clone();
+        cfg_acc.gcode.outer_wall_speed_mms = 200.0;
+        cfg_acc.gcode.outer_wall_accel_mms2 = 500.0;
+        let short_raw = ObjectToolpathsResult {
+            layers: vec![
+                two_layer.layers[0].clone(),
+                LayerToolpaths {
+                    layer_index: 1,
+                    branch_id: 0,
+                    isovalue: 2.0,
+                    paths: vec![ExtrusionPath {
+                        feature_kind: 0,
+                        wall_index: 0,
+                        filament_slot: 0,
+                        is_closed: false,
+                        total_length_mm: 5.0,
+                        mean_width_mm: 0.42,
+                        points: vec![
+                            pt(-2.5, 0.0, 2.0, 0.0, 0.0, 1.0),
+                            pt(2.5, 0.0, 2.0, 0.0, 0.0, 1.0),
+                        ],
+                    }],
+                },
+            ],
+            ..two_layer.clone()
+        };
+        let res_acc =
+            plan_and_emit_gcode_for_object("Acc", 3, &short_raw, Transform::IDENTITY, &cfg_acc);
+        assert!(res_acc.layers[1]
+            .segments
+            .iter()
+            .filter(|s| s.kind == PlannedMoveKind::OuterWall)
+            .all(|s| s.speed_limiter == SpeedLimiter::AccelOrCorner));
+
+        // 4. Small closed perimeter (< 18 mm) -> SmallPerimeter
+        let mut cfg_sp = cfg.clone();
+        cfg_sp.gcode.outer_wall_speed_mms = 40.0;
+        cfg_sp.gcode.outer_wall_accel_mms2 = 15000.0;
+        let small_loop = ObjectToolpathsResult {
+            layers: vec![
+                two_layer.layers[0].clone(),
+                LayerToolpaths {
+                    layer_index: 1,
+                    branch_id: 0,
+                    isovalue: 2.0,
+                    paths: vec![ExtrusionPath {
+                        feature_kind: 0,
+                        wall_index: 0,
+                        filament_slot: 0,
+                        is_closed: true,
+                        total_length_mm: 12.0,
+                        mean_width_mm: 0.42,
+                        points: vec![
+                            pt(-1.5, -1.5, 2.0, 0.0, 0.0, 1.0),
+                            pt(1.5, -1.5, 2.0, 0.0, 0.0, 1.0),
+                            pt(1.5, 1.5, 2.0, 0.0, 0.0, 1.0),
+                            pt(-1.5, 1.5, 2.0, 0.0, 0.0, 1.0),
+                        ],
+                    }],
+                },
+            ],
+            ..two_layer.clone()
+        };
+        let res_sp =
+            plan_and_emit_gcode_for_object("SP", 4, &small_loop, Transform::IDENTITY, &cfg_sp);
+        assert!(res_sp.layers[1]
+            .segments
+            .iter()
+            .filter(|s| s.kind == PlannedMoveKind::OuterWall)
+            .any(|s| s.speed_limiter == SpeedLimiter::SmallPerimeter));
+
+        // 5. 5-axis rotary C rate limit -> RotaryAxis
+        let mut cfg_rot = cfg.clone();
+        cfg_rot.machine.kinematics_mode = FiveAxisKinematicsMode::FiveAxisBC;
+        cfg_rot.machine.b_min_deg = 0.0;
+        cfg_rot.machine.b_max_deg = 65.0;
+        cfg_rot.machine.max_c_speed_deg_s = 20.0;
+        cfg_rot.machine.c_accel_deg_s2 = 5000.0;
+        cfg_rot.gcode.outer_wall_speed_mms = 120.0;
+        let tilt_rad = 30.0_f32.to_radians();
+        let mut cone_pts = Vec::new();
+        for i in 0..=12 {
+            let az = (i as f32) * std::f32::consts::TAU / 12.0;
+            cone_pts.push(pt(
+                20.0 * az.cos(),
+                20.0 * az.sin(),
+                4.0,
+                tilt_rad.sin() * az.cos(),
+                tilt_rad.sin() * az.sin(),
+                tilt_rad.cos(),
+            ));
+        }
+        let cone_raw = ObjectToolpathsResult {
+            layers: vec![
+                two_layer.layers[0].clone(),
+                LayerToolpaths {
+                    layer_index: 1,
+                    branch_id: 0,
+                    isovalue: 4.0,
+                    paths: vec![ExtrusionPath {
+                        feature_kind: 0,
+                        wall_index: 0,
+                        filament_slot: 0,
+                        is_closed: true,
+                        total_length_mm: 125.0,
+                        mean_width_mm: 0.42,
+                        points: cone_pts,
+                    }],
+                },
+            ],
+            ..two_layer.clone()
+        };
+        let res_rot =
+            plan_and_emit_gcode_for_object("Rot", 5, &cone_raw, Transform::IDENTITY, &cfg_rot);
+        assert!(res_rot.layers[1]
+            .segments
+            .iter()
+            .filter(|s| s.kind == PlannedMoveKind::OuterWall)
+            .any(|s| s.speed_limiter == SpeedLimiter::RotaryAxis));
+
+        // 6. 3-point Maxwell tilting-bed Z-rate limit -> MaxwellZ
+        let mut cfg_mw = cfg.clone();
+        cfg_mw.machine.kinematics_mode = FiveAxisKinematicsMode::FiveAxisTiltingBedAB;
+        cfg_mw.machine.bed_tilt_rate_model = crate::config::BedTiltRateModel::ThreePointMaxwell;
+        cfg_mw.machine.maxwell_coupling = crate::config::MaxwellCouplingConfig::voron_trident_250();
+        cfg_mw.machine.maxwell_coupling.max_z_speed_mms = 10.0;
+        cfg_mw.machine.maxwell_coupling.max_z_accel_mms2 = 200.0;
+        cfg_mw.machine.max_a_speed_deg_s = 300.0;
+        cfg_mw.machine.max_b_speed_deg_s = 300.0;
+        cfg_mw.machine.orientation_smoothing_window_mm = 0.0;
+        cfg_mw.gcode.outer_wall_speed_mms = 150.0;
+        let tilt_raw = ObjectToolpathsResult {
+            layers: vec![
+                two_layer.layers[0].clone(),
+                LayerToolpaths {
+                    layer_index: 1,
+                    branch_id: 0,
+                    isovalue: 5.0,
+                    paths: vec![ExtrusionPath {
+                        feature_kind: 0,
+                        wall_index: 0,
+                        filament_slot: 0,
+                        is_closed: false,
+                        total_length_mm: 30.0,
+                        mean_width_mm: 0.42,
+                        points: vec![
+                            pt(-15.0, 0.0, 5.0, -0.34, 0.0, 0.94),
+                            pt(0.0, 0.0, 5.0, 0.34, 0.0, 0.94),
+                            pt(15.0, 0.0, 5.0, -0.34, 0.0, 0.94),
+                        ],
+                    }],
+                },
+            ],
+            ..two_layer
+        };
+        let res_mw = plan_and_emit_gcode_for_object(
+            "MW",
+            6,
+            &tilt_raw,
+            Transform::from_xyz(80.0, 80.0, 0.0),
+            &cfg_mw,
+        );
+        assert!(res_mw.layers[1]
+            .segments
+            .iter()
+            .filter(|s| s.kind == PlannedMoveKind::OuterWall)
+            .any(|s| s.speed_limiter == SpeedLimiter::MaxwellZ));
     }
 }

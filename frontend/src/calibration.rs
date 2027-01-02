@@ -760,6 +760,8 @@ impl<'a> LayerSegmentBuilder<'a> {
                             sdf_mm_0: 0.0,
                             sdf_mm: 0.0,
                             sdf_mm_1: 0.0,
+                            speed_limiter: crate::gcode::SpeedLimiter::FeatureTarget,
+                            accel_limiter: crate::gcode::SpeedLimiter::FeatureTarget,
                         });
                         prev_bed = p_wipe;
                     }
@@ -814,6 +816,8 @@ impl<'a> LayerSegmentBuilder<'a> {
                 sdf_mm_0: 0.0,
                 sdf_mm: 0.0,
                 sdf_mm_1: 0.0,
+                speed_limiter: crate::gcode::SpeedLimiter::FeatureTarget,
+                accel_limiter: crate::gcode::SpeedLimiter::FeatureTarget,
             });
 
             let mid_len = (p_above - p_lift).length().max(1.0e-4);
@@ -855,6 +859,8 @@ impl<'a> LayerSegmentBuilder<'a> {
                 sdf_mm_0: 0.0,
                 sdf_mm: 0.0,
                 sdf_mm_1: 0.0,
+                speed_limiter: crate::gcode::SpeedLimiter::FeatureTarget,
+                accel_limiter: crate::gcode::SpeedLimiter::FeatureTarget,
             });
 
             self.segments.push(PlannedSegment {
@@ -895,6 +901,8 @@ impl<'a> LayerSegmentBuilder<'a> {
                 sdf_mm_0: 0.0,
                 sdf_mm: 0.0,
                 sdf_mm_1: 0.0,
+                speed_limiter: crate::gcode::SpeedLimiter::FeatureTarget,
+                accel_limiter: crate::gcode::SpeedLimiter::FeatureTarget,
             });
         } else {
             let p_prev_scene = prev_bed - self.basis.scene_to_gcode_offset;
@@ -937,6 +945,8 @@ impl<'a> LayerSegmentBuilder<'a> {
                 sdf_mm_0: 0.0,
                 sdf_mm: 0.0,
                 sdf_mm_1: 0.0,
+                speed_limiter: crate::gcode::SpeedLimiter::FeatureTarget,
+                accel_limiter: crate::gcode::SpeedLimiter::FeatureTarget,
             });
         }
         self.curr_pos_bed = Some(target_bed);
@@ -1036,6 +1046,8 @@ impl<'a> LayerSegmentBuilder<'a> {
             sdf_mm_0: 0.0,
             sdf_mm: 0.0,
             sdf_mm_1: 0.0,
+            speed_limiter: crate::gcode::SpeedLimiter::FeatureTarget,
+            accel_limiter: crate::gcode::SpeedLimiter::FeatureTarget,
         });
         self.curr_pos_bed = Some(p1_bed);
     }
@@ -1258,6 +1270,7 @@ fn finalize_calibration_gcode_result(
 
     let mut total_time_s = 0.0f32;
     let mut total_filament_mm = 0.0f32;
+    let mut speed_limiter_time_s = [0.0f32; crate::gcode::SpeedLimiter::COUNT];
     let mut extruding_move_count = 0usize;
     let mut travel_move_count = 0usize;
     let mut retract_count = 0usize;
@@ -1479,6 +1492,7 @@ fn finalize_calibration_gcode_result(
             if seg.kind.is_extruding() && seg.delta_e_mm > 1.0e-6 {
                 extruding_move_count += 1;
                 total_filament_mm += seg.delta_e_mm;
+                speed_limiter_time_s[seg.speed_limiter as usize] += seg.duration_s;
 
                 min_speed = min_speed.min(seg.cruise_speed_mms);
                 max_speed = max_speed.max(seg.cruise_speed_mms);
@@ -1762,6 +1776,7 @@ fn finalize_calibration_gcode_result(
         min_sdf_mm: -2.0,
         max_sdf_mm: 0.5,
         kinematics_limits: Default::default(),
+        speed_limiter_time_s,
     }
 }
 

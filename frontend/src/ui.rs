@@ -254,6 +254,17 @@ fn draw_nozzle_sdf_legend(
         });
 }
 
+fn draw_legend_swatch(ui: &mut egui::Ui, rgba: [f32; 4]) {
+    let (swatch_rect, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
+    ui.painter()
+        .rect_filled(swatch_rect, 2.0, rgba_to_color32(rgba));
+    ui.painter().rect_stroke(
+        swatch_rect,
+        2.0,
+        egui::Stroke::new(0.75_f32, egui::Color32::from_gray(80)),
+    );
+}
+
 /// Renders a categorical color swatch legend for discrete modes (Feature Types, Branches, Special Layers).
 fn draw_categorical_swatch_legend(
     ui: &mut egui::Ui,
@@ -263,27 +274,131 @@ fn draw_categorical_swatch_legend(
     egui::Frame::group(ui.style())
         .inner_margin(egui::Margin::symmetric(6.0, 5.0))
         .show(ui, |ui| {
-            ui.small(
-                egui::RichText::new(title)
-                    .strong()
-                    .color(egui::Color32::from_rgb(230, 238, 250)),
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(title)
+                        .small()
+                        .strong()
+                        .color(egui::Color32::from_rgb(230, 238, 250)),
+                )
+                .wrap(),
             );
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = egui::vec2(8.0, 4.0);
-                for &(label, rgba) in items {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 4.0;
-                        let (swatch_rect, _) =
-                            ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
-                        ui.painter()
-                            .rect_filled(swatch_rect, 2.0, rgba_to_color32(rgba));
-                        ui.painter().rect_stroke(
-                            swatch_rect,
-                            2.0,
-                            egui::Stroke::new(0.75_f32, egui::Color32::from_gray(80)),
-                        );
-                        ui.small(egui::RichText::new(label).color(egui::Color32::from_gray(230)));
-                    });
+            let max_row_w = ui.available_width().max(120.0);
+            let font_id = egui::TextStyle::Small.resolve(ui.style());
+            let text_color = egui::Color32::from_gray(230);
+            let item_gap = 10.0_f32;
+            let mut rows: Vec<Vec<usize>> = Vec::new();
+            let mut cur_row: Vec<usize> = Vec::new();
+            let mut cur_w = 0.0_f32;
+            for (idx, &(label, _)) in items.iter().enumerate() {
+                let text_w = ui
+                    .painter()
+                    .layout_no_wrap(label.to_string(), font_id.clone(), text_color)
+                    .size()
+                    .x;
+                let item_w = 10.0 + 4.0 + text_w;
+                if !cur_row.is_empty() && cur_w + item_gap + item_w > max_row_w {
+                    rows.push(std::mem::take(&mut cur_row));
+                    cur_w = 0.0;
+                }
+                if !cur_row.is_empty() {
+                    cur_w += item_gap;
+                }
+                cur_row.push(idx);
+                cur_w += item_w;
+            }
+            if !cur_row.is_empty() {
+                rows.push(cur_row);
+            }
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 3.0;
+                for row in rows {
+                    if row.len() == 1 {
+                        let (label, rgba) = items[row[0]];
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            draw_legend_swatch(ui, rgba);
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(label).small().color(text_color),
+                                )
+                                .wrap(),
+                            );
+                        });
+                    } else {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = item_gap;
+                            for &idx in &row {
+                                let (label, rgba) = items[idx];
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 4.0;
+                                    draw_legend_swatch(ui, rgba);
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(label).small().color(text_color),
+                                        )
+                                        .wrap_mode(egui::TextWrapMode::Extend),
+                                    );
+                                });
+                            }
+                        });
+                    }
+                }
+            });
+        });
+}
+
+/// Renders a vertical categorical swatch legend with optional aligned percentages and hover tooltips.
+fn draw_vertical_swatch_legend(
+    ui: &mut egui::Ui,
+    title: &str,
+    items: &[(&str, Option<&str>, Option<&str>, [f32; 4])],
+) {
+    egui::Frame::group(ui.style())
+        .inner_margin(egui::Margin::symmetric(6.0, 5.0))
+        .show(ui, |ui| {
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(title)
+                        .small()
+                        .strong()
+                        .color(egui::Color32::from_rgb(230, 238, 250)),
+                )
+                .wrap(),
+            );
+            let has_pct = items.iter().any(|item| item.1.is_some());
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 3.0;
+                for &(label, pct, tooltip, rgba) in items {
+                    let row_resp = ui
+                        .horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 5.0;
+                            draw_legend_swatch(ui, rgba);
+                            if has_pct {
+                                ui.add_sized(
+                                    egui::vec2(44.0, 12.0),
+                                    egui::Label::new(
+                                        egui::RichText::new(pct.unwrap_or("  —  "))
+                                            .small()
+                                            .monospace()
+                                            .color(egui::Color32::from_rgb(185, 200, 220)),
+                                    )
+                                    .wrap_mode(egui::TextWrapMode::Extend),
+                                );
+                            }
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(label)
+                                        .small()
+                                        .color(egui::Color32::from_gray(230)),
+                                )
+                                .wrap(),
+                            );
+                        })
+                        .response;
+                    if let Some(tip) = tooltip {
+                        row_resp.on_hover_text(tip);
+                    }
                 }
             });
         });
@@ -1106,6 +1221,55 @@ fn render_toolpath_color_legend(
         return;
     }
 
+    if vis_state.toolpath_color_mode == ToolpathColorMode::BySpeedLimiter {
+        let mut owned_items: Vec<(&'static str, Option<String>, Option<&'static str>, [f32; 4])> =
+            Vec::new();
+        if let Some(ref planned) = vis_state.cached_planned_gcode {
+            let total_s: f32 = planned.speed_limiter_time_s.iter().sum();
+            if total_s > 1.0e-4 {
+                let mut active: Vec<(crate::gcode::SpeedLimiter, f32)> =
+                    crate::gcode::SpeedLimiter::ALL
+                        .iter()
+                        .copied()
+                        .map(|lim| (lim, planned.speed_limiter_time_s[lim as usize]))
+                        .filter(|&(_, t)| t > 1.0e-4)
+                        .collect();
+                active.sort_by(|a, b| b.1.total_cmp(&a.1));
+                for (lim, t_s) in active {
+                    let pct = 100.0 * (t_s / total_s);
+                    owned_items.push((
+                        lim.label(),
+                        Some(format!("{pct:>5.1}%")),
+                        Some(lim.description()),
+                        lim.color_srgba(),
+                    ));
+                }
+            }
+        }
+        if owned_items.is_empty() {
+            for lim in crate::gcode::SpeedLimiter::ALL {
+                owned_items.push((
+                    lim.label(),
+                    None,
+                    Some(lim.description()),
+                    lim.color_srgba(),
+                ));
+            }
+        }
+        owned_items.push((
+            "Z-Hop",
+            None,
+            Some("Non-extruding Z-hop / clearance lift move"),
+            [0.98, 0.92, 0.22, 1.0],
+        ));
+        let borrowed: Vec<(&str, Option<&str>, Option<&str>, [f32; 4])> = owned_items
+            .iter()
+            .map(|(label, pct, tip, rgba)| (*label, pct.as_deref(), *tip, *rgba))
+            .collect();
+        draw_vertical_swatch_legend(ui, "Speed Limiting Factor (by Print Time)", &borrowed);
+        return;
+    }
+
     if vis_state.toolpath_color_mode == ToolpathColorMode::ByNozzleSdf {
         let h_ref_mm = nozzle_sdf_reference_layer_height_mm(config);
         let observed_range = if let Some(ref planned) = vis_state.cached_planned_gcode {
@@ -1197,6 +1361,7 @@ fn render_toolpath_color_legend(
             | ToolpathColorMode::ByToolOrFilament
             | ToolpathColorMode::ByOpticalComposite
             | ToolpathColorMode::BySurfaceNormalUsage
+            | ToolpathColorMode::BySpeedLimiter
             | ToolpathColorMode::ByNozzleSdf => {
                 unreachable!()
             }
