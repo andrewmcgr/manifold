@@ -162,6 +162,7 @@ struct EikonalSolverContext {
     ConformalSkinSpec conformalSkin{};
     std::vector<SpatialOrientationHint> conformalSkinHints;
     const ExactMeshSdf* exactSdf = nullptr;
+    float maxNonplanarSlopeDeg = 35.0f;
 };
 
 /// Pluggable strategy for computing and clamping the local 5/6-axis tool orientation

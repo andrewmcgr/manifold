@@ -1069,15 +1069,15 @@ std::pair<float, float> ToolClearanceConstraint::computeMaxClearanceSlopeXYRad(
     const ToolSpec& tool) noexcept
 {
     if (tool.clearance_mode == 1) {
-        const float thetaDeg = std::clamp(tool.cone_half_angle_deg, 5.0f, 80.0f);
-        const float alphaRad = std::clamp((90.0f - thetaDeg) * kDegToRad, 8.0f * kDegToRad, 75.0f * kDegToRad);
+        const float thetaDeg = std::clamp(tool.cone_half_angle_deg, 5.0f, 85.0f);
+        const float alphaRad = std::clamp((90.0f - thetaDeg) * kDegToRad, 2.0f * kDegToRad, 75.0f * kDegToRad);
         return {alphaRad, alphaRad};
     }
     if (tool.clearance_mode == 2) {
-        const float thetaXDeg = std::clamp(tool.rect_half_angle_x_deg, 5.0f, 80.0f);
-        const float thetaYDeg = std::clamp(tool.rect_half_angle_y_deg, 5.0f, 80.0f);
-        const float alphaXRad = std::clamp((90.0f - thetaXDeg) * kDegToRad, 8.0f * kDegToRad, 75.0f * kDegToRad);
-        const float alphaYRad = std::clamp((90.0f - thetaYDeg) * kDegToRad, 8.0f * kDegToRad, 75.0f * kDegToRad);
+        const float thetaXDeg = std::clamp(tool.rect_half_angle_x_deg, 5.0f, 85.0f);
+        const float thetaYDeg = std::clamp(tool.rect_half_angle_y_deg, 5.0f, 85.0f);
+        const float alphaXRad = std::clamp((90.0f - thetaXDeg) * kDegToRad, 2.0f * kDegToRad, 75.0f * kDegToRad);
+        const float alphaYRad = std::clamp((90.0f - thetaYDeg) * kDegToRad, 2.0f * kDegToRad, 75.0f * kDegToRad);
         return {alphaXRad, alphaYRad};
     }
 
@@ -1107,7 +1107,7 @@ std::pair<float, float> ToolClearanceConstraint::computeMaxClearanceSlopeXYRad(
         return {45.0f * kDegToRad, 45.0f * kDegToRad};
     }
 
-    const float alphaRad = std::clamp(std::atan(minTanAlpha), 8.0f * kDegToRad, 75.0f * kDegToRad);
+    const float alphaRad = std::clamp(std::atan(minTanAlpha), 2.0f * kDegToRad, 75.0f * kDegToRad);
     return {alphaRad, alphaRad};
 }
 
@@ -1116,11 +1116,422 @@ float ToolClearanceConstraint::computeMaxClearanceSlopeRad(const ToolSpec& tool)
     return std::min(alphaX, alphaY);
 }
 
+namespace {
+
+std::pair<float, float> effectiveMaxClearanceSlopeXYRad(const EikonalSolverContext& ctx) noexcept {
+    const auto [alphaX, alphaY] =
+        ToolClearanceConstraint::computeMaxClearanceSlopeXYRad(ctx.activeTool);
+    const float capRad = std::clamp(ctx.maxNonplanarSlopeDeg, 0.0f, 85.0f) * kDegToRad;
+    return {std::min(alphaX, capRad), std::min(alphaY, capRad)};
+}
+
+/// Projects `domain.tau` onto a strictly bed-monotone slope cone respecting both the
+/// active tool's solved tilt and the effective clearance + `maxNonplanarSlopeDeg` cone.
+/// Uses an exact 2-phase difference-constraint Bellman-Ford relaxation (seed lower-bound
+/// lift followed by upper-envelope min projection) so arbitrarily long ramps converge
+/// globally with no `lo > hi` midpoint fixed-point stall.
+void projectTauToMonotoneSlopeCone(
+    ActiveVolumeDomain& domain,
+    const EikonalSolverContext& ctx,
+    std::uint32_t numRounds)
+{
+    const std::size_t n = domain.coords.size();
+    if (n == 0 || numRounds == 0 || domain.octantWavefronts[0].numLevels() == 0) {
+        return;
+    }
+
+    const auto [alphaMaxX, alphaMaxY] = effectiveMaxClearanceSlopeXYRad(ctx);
+    const bool isRectilinear = (ctx.activeTool.clearance_mode == 2);
+    const float dx = static_cast<float>(domain.voxelSize);
+    const float tanAlphaX = std::tan(std::clamp(alphaMaxX, 0.0f, 82.0f * kDegToRad));
+    const float tanAlphaY = std::tan(std::clamp(alphaMaxY, 0.0f, 82.0f * kDegToRad));
+
+    std::vector<std::array<float, 3>> bedNormals(n, {0.0f, 0.0f, 1.0f});
+    std::vector<std::array<float, 3>> travelAxes(n, {1.0f, 0.0f, 0.0f});
+    std::vector<std::array<float, 3>> lateralAxes(n, {0.0f, 1.0f, 0.0f});
+    std::vector<float> toolTiltRad(n, 0.0f);
+
+    tbb::parallel_for(
+        tbb::blocked_range<std::size_t>(0, n, 512),
+        [&](const tbb::blocked_range<std::size_t>& r) {
+            for (std::size_t i = r.begin(); i != r.end(); ++i) {
+                const NozzleBasis baseFrame =
+                    ctx.backend.queryNozzleFrame(domain.posBed[i], {1.0f, 0.0f, 0.0f});
+                bedNormals[i] = baseFrame.nozzle_axis;
+                travelAxes[i] = baseFrame.travel_axis;
+                lateralAxes[i] = baseFrame.lateral_axis;
+                toolTiltRad[i] = std::clamp(domain.toolTiltDeg[i], 0.0f, 82.0f) * kDegToRad;
+            }
+        });
+
+    auto computeEdgeBounds = [&](
+        std::size_t idx,
+        std::size_t u,
+        float& outDz,
+        float& outDr,
+        float& outGZMin,
+        float& outGZMax,
+        float& outMaxLat) noexcept {
+        const auto& pIdx = domain.posBed[idx];
+        const auto& nBed = bedNormals[idx];
+        const std::array<float, 3> dp{
+            pIdx[0] - domain.posBed[u][0],
+            pIdx[1] - domain.posBed[u][1],
+            pIdx[2] - domain.posBed[u][2]};
+        const float dz = dot3(dp, nBed);
+        const std::array<float, 3> dpLat{
+            dp[0] - dz * nBed[0],
+            dp[1] - dz * nBed[1],
+            dp[2] - dz * nBed[2]};
+        const float dr = length3(dpLat);
+        const float sEdge = std::clamp(0.5f * (domain.slowness[idx] + domain.slowness[u]), 0.35f, 2.20f);
+
+        float alphaDir = alphaMaxX;
+        if (isRectilinear && dr > 1.0e-5f) {
+            const float invDr = 1.0f / dr;
+            const std::array<float, 3> dirLat{
+                dpLat[0] * invDr,
+                dpLat[1] * invDr,
+                dpLat[2] * invDr};
+            const float cx = dot3(dirLat, travelAxes[idx]);
+            const float cy = dot3(dirLat, lateralAxes[idx]);
+            alphaDir = std::atan(std::hypot(cx * tanAlphaX, cy * tanAlphaY));
+        }
+        const float toolTiltEdge = 0.5f * (toolTiltRad[idx] + toolTiltRad[u]);
+        const float thetaMax = std::min(82.0f * kDegToRad, toolTiltEdge + alphaDir);
+
+        float gZMin = std::max(0.25f, 0.88f * sEdge * std::cos(thetaMax));
+        const bool touchesBedSeed =
+            (idx < domain.isBedSeed.size() && domain.isBedSeed[idx]) ||
+            (u < domain.isBedSeed.size() && domain.isBedSeed[u]);
+        if (touchesBedSeed) {
+            gZMin = std::min(gZMin, 0.95f);
+        }
+        outDz = dz;
+        outDr = dr;
+        outGZMin = gZMin;
+        outGZMax = std::max(1.35f * sEdge, 1.35f);
+        outMaxLat = sEdge * std::sin(thetaMax) * dr;
+    };
+
+    auto runWavefrontPass = [&](auto&& visitVoxel) {
+        for (const auto& wf : domain.octantWavefronts) {
+            const std::size_t numLvls = wf.numLevels();
+            auto runSlice = [&](std::size_t lvl) {
+                const std::size_t beginOff = wf.levelOffsets[lvl];
+                const std::size_t endOff = wf.levelOffsets[lvl + 1];
+                const std::size_t count = endOff - beginOff;
+                if (count >= kMinParallelWavefrontSize) {
+                    tbb::parallel_for(
+                        tbb::blocked_range<std::size_t>(beginOff, endOff, kMinParallelWavefrontSize),
+                        [&](const tbb::blocked_range<std::size_t>& r) {
+                            for (std::size_t pos = r.begin(); pos != r.end(); ++pos) {
+                                visitVoxel(wf.indices[pos]);
+                            }
+                        });
+                } else {
+                    for (std::size_t pos = beginOff; pos < endOff; ++pos) {
+                        visitVoxel(wf.indices[pos]);
+                    }
+                }
+            };
+            for (std::size_t lvl = 0; lvl < numLvls; ++lvl) {
+                runSlice(lvl);
+            }
+            for (std::size_t lvl = numLvls; lvl-- > 0;) {
+                runSlice(lvl);
+            }
+        }
+    };
+
+    // Phase 1: Seed lower-bound lift via max-relaxation over pinned seeds.
+    std::vector<float> lb(n, -kInfinityTau);
+    tbb::parallel_for(
+        tbb::blocked_range<std::size_t>(0, n, 512),
+        [&](const tbb::blocked_range<std::size_t>& r) {
+            for (std::size_t i = r.begin(); i != r.end(); ++i) {
+                if (domain.isInterior[i] &&
+                    domain.isPinnedSeed[i] &&
+                    domain.tau[i] < 0.5f * kInfinityTau) {
+                    lb[i] = domain.tau[i];
+                }
+            }
+        });
+
+    for (std::uint32_t round = 0; round < numRounds; ++round) {
+        std::atomic<bool> changed{false};
+        runWavefrontPass([&](std::size_t idx) {
+            if (!domain.isInterior[idx] || domain.isPinnedSeed[idx]) {
+                return;
+            }
+            float best = lb[idx];
+            for (const std::int32_t nb : domain.neighbors6[idx]) {
+                if (nb < 0) {
+                    continue;
+                }
+                const auto u = static_cast<std::size_t>(nb);
+                if (!domain.isInterior[u] || lb[u] <= -0.5f * kInfinityTau) {
+                    continue;
+                }
+                float dz = 0.0f;
+                float dr = 0.0f;
+                float gZMin = 0.0f;
+                float gZMax = 0.0f;
+                float maxLat = 0.0f;
+                computeEdgeBounds(idx, u, dz, dr, gZMin, gZMax, maxLat);
+
+                float cand = -kInfinityTau;
+                if (dz > 0.5f * dx) {
+                    cand = lb[u] + gZMin * dz;
+                } else if (dz < -0.5f * dx) {
+                    cand = lb[u] - gZMax * (-dz);
+                } else if (dr > 0.5f * dx) {
+                    cand = lb[u] - maxLat;
+                }
+                if (cand > best) {
+                    best = cand;
+                }
+            }
+            if (best > lb[idx] + 1.0e-5f) {
+                lb[idx] = best;
+                changed.store(true, std::memory_order_relaxed);
+            }
+        });
+        if (!changed.load(std::memory_order_relaxed)) {
+            break;
+        }
+    }
+
+    tbb::parallel_for(
+        tbb::blocked_range<std::size_t>(0, n, 512),
+        [&](const tbb::blocked_range<std::size_t>& r) {
+            for (std::size_t i = r.begin(); i != r.end(); ++i) {
+                if (domain.isInterior[i] &&
+                    !domain.isPinnedSeed[i] &&
+                    domain.tau[i] < 0.5f * kInfinityTau) {
+                    const float lbVal = (lb[i] > -0.5f * kInfinityTau) ? lb[i] : 0.0f;
+                    domain.tau[i] = std::max({0.0f, domain.tau[i], lbVal});
+                }
+            }
+        });
+
+    // Phase 2: Exact upper-envelope min projection over all interior neighbors.
+    for (std::uint32_t round = 0; round < numRounds; ++round) {
+        std::atomic<bool> changed{false};
+        runWavefrontPass([&](std::size_t idx) {
+            if (!domain.isInterior[idx] ||
+                domain.isPinnedSeed[idx] ||
+                domain.tau[idx] >= 0.5f * kInfinityTau) {
+                return;
+            }
+            float best = domain.tau[idx];
+            for (const std::int32_t nb : domain.neighbors6[idx]) {
+                if (nb < 0) {
+                    continue;
+                }
+                const auto u = static_cast<std::size_t>(nb);
+                if (!domain.isInterior[u] || domain.tau[u] >= 0.5f * kInfinityTau) {
+                    continue;
+                }
+                const float tauU = domain.tau[u];
+                float dz = 0.0f;
+                float dr = 0.0f;
+                float gZMin = 0.0f;
+                float gZMax = 0.0f;
+                float maxLat = 0.0f;
+                computeEdgeBounds(idx, u, dz, dr, gZMin, gZMax, maxLat);
+
+                float cand = kInfinityTau;
+                if (dz > 0.5f * dx) {
+                    cand = tauU + gZMax * dz;
+                } else if (dz < -0.5f * dx) {
+                    cand = tauU - gZMin * (-dz);
+                } else if (dr > 0.5f * dx) {
+                    cand = tauU + maxLat;
+                }
+                if (cand < best) {
+                    best = cand;
+                }
+            }
+            if (best < domain.tau[idx] - 1.0e-6f) {
+                const float clamped = std::max(0.0f, best);
+                if (domain.tau[idx] - clamped > 1.0e-5f) {
+                    changed.store(true, std::memory_order_relaxed);
+                }
+                domain.tau[idx] = clamped;
+            }
+        });
+        if (!changed.load(std::memory_order_relaxed)) {
+            break;
+        }
+    }
+}
+
+/// Initializes `domain.tau` by sweeping a cone-constrained causal Eikonal wavefront
+/// from pinned seed voxels so sloped bends and down-sloping overhangs exploit legal
+/// tilted isosurfaces while remaining strictly bed-monotone with zero negative cycles.
+void initTauByConeConstrainedEikonal(
+    ActiveVolumeDomain& domain,
+    const EikonalSolverContext& ctx,
+    const std::vector<float>& axialProjections)
+{
+    const std::size_t n = domain.coords.size();
+    if (n == 0 || domain.octantWavefronts[0].numLevels() == 0) {
+        return;
+    }
+
+    const auto [alphaMaxX, alphaMaxY] = effectiveMaxClearanceSlopeXYRad(ctx);
+    const bool isRectilinear = (ctx.activeTool.clearance_mode == 2);
+    const bool rotational = ctx.activeTool.has_rotational_axes;
+    const float maxMachineAngleRad =
+        std::clamp(ctx.activeTool.max_angle_from_bed_normal_deg, 0.0f, 89.0f) * kDegToRad;
+    const float dx = static_cast<float>(domain.voxelSize);
+    const float tanAlphaX = std::tan(std::clamp(alphaMaxX, 0.0f, 82.0f * kDegToRad));
+    const float tanAlphaY = std::tan(std::clamp(alphaMaxY, 0.0f, 82.0f * kDegToRad));
+
+    std::vector<std::array<float, 3>> bedNormals(n, {0.0f, 0.0f, 1.0f});
+    std::vector<std::array<float, 3>> travelAxes(n, {1.0f, 0.0f, 0.0f});
+    std::vector<std::array<float, 3>> lateralAxes(n, {0.0f, 1.0f, 0.0f});
+    std::vector<float> maxToolTiltRad(n, 0.0f);
+
+    tbb::parallel_for(
+        tbb::blocked_range<std::size_t>(0, n, 512),
+        [&](const tbb::blocked_range<std::size_t>& r) {
+            for (std::size_t i = r.begin(); i != r.end(); ++i) {
+                const NozzleBasis baseFrame =
+                    ctx.backend.queryNozzleFrame(domain.posBed[i], {1.0f, 0.0f, 0.0f});
+                bedNormals[i] = baseFrame.nozzle_axis;
+                travelAxes[i] = baseFrame.travel_axis;
+                lateralAxes[i] = baseFrame.lateral_axis;
+                const bool isBed = (i < domain.isBedSeed.size() && domain.isBedSeed[i]);
+                if (!rotational || maxMachineAngleRad <= 1.0e-5f || isBed) {
+                    maxToolTiltRad[i] = 0.0f;
+                } else {
+                    const float hBedMm =
+                        std::max(0.0f, dot3(domain.posBed[i], baseFrame.nozzle_axis) - domain.minZBed);
+                    maxToolTiltRad[i] = std::clamp(
+                        computeBedSafeTiltRad(ctx.activeTool, hBedMm, maxMachineAngleRad),
+                        0.0f,
+                        82.0f * kDegToRad);
+                }
+                if (domain.isInterior[i] && !domain.isPinnedSeed[i]) {
+                    domain.tau[i] = kInfinityTau;
+                }
+            }
+        });
+
+    auto relaxVoxel = [&](std::size_t idx) {
+        if (!domain.isInterior[idx] || domain.isPinnedSeed[idx]) {
+            return;
+        }
+        const auto& pIdx = domain.posBed[idx];
+        const auto& nBed = bedNormals[idx];
+        const auto& n6 = domain.neighbors6[idx];
+        float best = domain.tau[idx];
+
+        for (const std::int32_t nb : n6) {
+            if (nb < 0) {
+                continue;
+            }
+            const auto u = static_cast<std::size_t>(nb);
+            if (!domain.isInterior[u] || domain.tau[u] >= 0.5f * kInfinityTau) {
+                continue;
+            }
+            const float tauU = domain.tau[u];
+            const std::array<float, 3> dp{
+                pIdx[0] - domain.posBed[u][0],
+                pIdx[1] - domain.posBed[u][1],
+                pIdx[2] - domain.posBed[u][2]};
+            const float dz = dot3(dp, nBed);
+            const std::array<float, 3> dpLat{
+                dp[0] - dz * nBed[0],
+                dp[1] - dz * nBed[1],
+                dp[2] - dz * nBed[2]};
+            const float dr = length3(dpLat);
+
+            float alphaDir = alphaMaxX;
+            if (isRectilinear && dr > 1.0e-5f) {
+                const float invDr = 1.0f / dr;
+                const std::array<float, 3> dirLat{
+                    dpLat[0] * invDr,
+                    dpLat[1] * invDr,
+                    dpLat[2] * invDr};
+                const float cx = dot3(dirLat, travelAxes[idx]);
+                const float cy = dot3(dirLat, lateralAxes[idx]);
+                alphaDir = std::atan(std::hypot(cx * tanAlphaX, cy * tanAlphaY));
+            }
+            const float toolTiltEdge = 0.5f * (maxToolTiltRad[idx] + maxToolTiltRad[u]);
+            const float thetaMax = std::min(82.0f * kDegToRad, toolTiltEdge + alphaDir);
+
+            float cand = kInfinityTau;
+            if (dz > 0.5f * dx) {
+                cand = tauU + dz;
+            } else if (dz < -0.5f * dx) {
+                cand = tauU - std::min(std::cos(thetaMax), 0.999f) * (-dz);
+            } else if (dr > 0.5f * dx) {
+                cand = tauU + std::sin(thetaMax) * dr;
+            }
+            if (cand < best) {
+                best = cand;
+            }
+        }
+
+        if (best < 0.5f * kInfinityTau) {
+            domain.tau[idx] = std::max(0.0f, best);
+        }
+    };
+
+    auto relaxSlice = [&](const WavefrontSchedule& wf, std::size_t lvl) {
+        const std::size_t beginOff = wf.levelOffsets[lvl];
+        const std::size_t endOff = wf.levelOffsets[lvl + 1];
+        const std::size_t count = endOff - beginOff;
+        if (count >= kMinParallelWavefrontSize) {
+            tbb::parallel_for(
+                tbb::blocked_range<std::size_t>(beginOff, endOff, kMinParallelWavefrontSize),
+                [&](const tbb::blocked_range<std::size_t>& r) {
+                    for (std::size_t pos = r.begin(); pos != r.end(); ++pos) {
+                        relaxVoxel(wf.indices[pos]);
+                    }
+                });
+        } else {
+            for (std::size_t pos = beginOff; pos < endOff; ++pos) {
+                relaxVoxel(wf.indices[pos]);
+            }
+        }
+    };
+
+    for (std::uint32_t round = 0; round < 4u; ++round) {
+        for (const auto& wf : domain.octantWavefronts) {
+            const std::size_t numLvls = wf.numLevels();
+            for (std::size_t lvl = 0; lvl < numLvls; ++lvl) {
+                relaxSlice(wf, lvl);
+            }
+            for (std::size_t lvl = numLvls; lvl-- > 0;) {
+                relaxSlice(wf, lvl);
+            }
+        }
+    }
+
+    tbb::parallel_for(
+        tbb::blocked_range<std::size_t>(0, n, 512),
+        [&](const tbb::blocked_range<std::size_t>& r) {
+            for (std::size_t i = r.begin(); i != r.end(); ++i) {
+                if (domain.isInterior[i] &&
+                    !domain.isPinnedSeed[i] &&
+                    domain.tau[i] >= 0.5f * kInfinityTau) {
+                    domain.tau[i] = std::max(0.0f, axialProjections[i] - domain.minZBed);
+                }
+            }
+        });
+}
+
+} // namespace
+
 void ToolClearanceConstraint::applyPreSweepModifiers(
     ActiveVolumeDomain& domain,
     const EikonalSolverContext& ctx) const
 {
-    const auto [alphaMaxXRad, alphaMaxYRad] = computeMaxClearanceSlopeXYRad(ctx.activeTool);
+    const auto [alphaMaxXRad, alphaMaxYRad] = effectiveMaxClearanceSlopeXYRad(ctx);
     const bool isRectilinear = (ctx.activeTool.clearance_mode == 2);
     const std::size_t n = domain.coords.size();
 
@@ -1160,7 +1571,7 @@ void ToolClearanceConstraint::enforceOnField(
         return;
     }
 
-    const auto [alphaMaxXRad, alphaMaxYRad] = computeMaxClearanceSlopeXYRad(ctx.activeTool);
+    const auto [alphaMaxXRad, alphaMaxYRad] = effectiveMaxClearanceSlopeXYRad(ctx);
     const bool isRectilinear = (ctx.activeTool.clearance_mode == 2);
     const float cosAlphaMax = std::cos(alphaMaxXRad);
     const float tanAlphaMaxX = std::tan(std::clamp(alphaMaxXRad, 0.0f, 0.495f * kPi));
@@ -1233,6 +1644,9 @@ void ToolClearanceConstraint::enforceOnField(
     if (anyViolation.load(std::memory_order_relaxed)) {
         runInteriorFastSweeping(domain, 1, /*useDirectionalGuidance=*/true);
     }
+
+    // Hard monotone vertical & slope-cone projection: prevents inversions and extreme slopes.
+    projectTauToMonotoneSlopeCone(domain, ctx, 2u);
 }
 
 // ============================================================================
@@ -1363,8 +1777,17 @@ void OverhangIslandConstraint::applyPreSweepModifiers(
                     }
                     coherenceFactor = smoothstep01(0.45f, 0.80f, avgNrmDot);
                 } else {
-                    // Also probe inward along -n_surf to verify that this surface is backed by solid
-                    // interior rather than a thin fin/arch tip where opposite walls would fight each other.
+                    // Verify 1-voxel inward step is interior, then probe deeper along -n_surf to
+                    // damp sharp 90 deg corners (|probeDot| ~ 0) while preserving thin hollow walls
+                    // whose opposite parallel face has probeDot ~ -1.
+                    const openvdb::Coord nearCoord = domain.coords[i].offsetBy(
+                        static_cast<int>(std::lround(-nSurf[0])),
+                        static_cast<int>(std::lround(-nSurf[1])),
+                        static_cast<int>(std::lround(-nSurf[2])));
+                    const std::int32_t nearIdx = domain.findVoxelIndex(nearCoord);
+                    if (nearIdx < 0 || !domain.isInterior[static_cast<std::size_t>(nearIdx)]) {
+                        continue;
+                    }
                     const int probeSteps =
                         std::clamp<int>(static_cast<int>(std::lround(1.5f / dx)), 3, 6);
                     const openvdb::Coord probeCoord = domain.coords[i].offsetBy(
@@ -1377,11 +1800,14 @@ void OverhangIslandConstraint::applyPreSweepModifiers(
                     }
                     const float probeDot =
                         dot3(nSurf, domain.sdfGrad[static_cast<std::size_t>(probeIdx)]);
+                    const float effectiveProbeFactor = std::max(
+                        smoothstep01(0.55f, 0.85f, probeDot),
+                        0.85f * smoothstep01(0.90f, 0.97f, -probeDot));
 
                     coherenceFactor =
                         smoothstep01(0.75f, 0.94f, avgNrmDot) *
                         smoothstep01(0.35f, 0.80f, minNrmDot) *
-                        smoothstep01(0.55f, 0.85f, probeDot);
+                        effectiveProbeFactor;
                 }
                 if (coherenceFactor <= 1.0e-4f) {
                     continue;
@@ -1493,69 +1919,17 @@ void OverhangIslandConstraint::enforceOnField(
         }
     }
 
-    const float dx = static_cast<float>(domain.voxelSize);
-    const float epsStep = 0.02f * dx;
-
-    struct HeapEntry {
-        float tau;
-        std::size_t idx;
-        bool operator>(const HeapEntry& other) const noexcept {
-            return tau > other.tau;
-        }
-    };
-
-    std::priority_queue<HeapEntry, std::vector<HeapEntry>, std::greater<HeapEntry>> pq;
-    std::vector<std::uint8_t> settled(n, 0);
-    std::vector<float> causalTau(n, kInfinityTau);
-
-    std::size_t seedCount = 0;
-    for (std::size_t i = 0; i < n; ++i) {
-        if (domain.isSeed[i]) {
-            causalTau[i] = std::max(0.0f, domain.tau[i]);
-            pq.push(HeapEntry{causalTau[i], i});
-            ++seedCount;
-        }
-    }
-
-    if (seedCount == 0) {
-        return;
-    }
-
-    while (!pq.empty()) {
-        const HeapEntry top = pq.top();
-        pq.pop();
-
-        const std::size_t u = top.idx;
-        if (settled[u]) {
-            continue;
-        }
-        settled[u] = 1;
-
-        const auto& n6 = domain.neighbors6[u];
-        for (const std::int32_t nb : n6) {
-            if (nb < 0) {
-                continue;
-            }
-            const std::size_t v = static_cast<std::size_t>(nb);
-            if (settled[v] || !domain.isInterior[v]) {
-                continue;
-            }
-
-            const float requiredMin = causalTau[u] + epsStep;
-            const float candidate = std::max(domain.tau[v], requiredMin);
-            if (candidate < causalTau[v]) {
-                causalTau[v] = candidate;
-                pq.push(HeapEntry{candidate, v});
-            }
-        }
-    }
-
+    // Keep \tau non-negative on non-pinned interior voxels without overwriting the
+    // slope-cone / clearance-constrained field with a 0.02*dx Dijkstra shockwave on
+    // cantilevered overhangs (supports/bridges/wave overhangs handle those regions).
     tbb::parallel_for(
         tbb::blocked_range<std::size_t>(0, n, 512),
         [&](const tbb::blocked_range<std::size_t>& r) {
             for (std::size_t i = r.begin(); i != r.end(); ++i) {
-                if (domain.isInterior[i] && settled[i] && !domain.isPinnedSeed[i]) {
-                    domain.tau[i] = causalTau[i];
+                if (domain.isInterior[i] &&
+                    !domain.isPinnedSeed[i] &&
+                    domain.tau[i] < 0.5f * kInfinityTau) {
+                    domain.tau[i] = std::max(0.0f, domain.tau[i]);
                 }
             }
         });
@@ -2385,8 +2759,9 @@ CrownAlignmentState buildCrownAlignmentState(
     const float maxSlopeRad =
         std::clamp(ctx.conformalSkin.max_slope_angle_deg, 10.0f, 85.0f) * kDegToRad;
     const float cosMaxSlope = std::cos(maxSlopeRad);
+    const auto [effAxCrown, effAyCrown] = effectiveMaxClearanceSlopeXYRad(ctx);
     const float clearanceSlopeRad =
-        ToolClearanceConstraint::computeMaxClearanceSlopeRad(ctx.activeTool) +
+        std::min(effAxCrown, effAyCrown) +
         (ctx.activeTool.has_rotational_axes
              ? std::clamp(ctx.activeTool.max_angle_from_bed_normal_deg, 0.0f, 85.0f) * kDegToRad
              : 0.0f);
@@ -2738,13 +3113,19 @@ void updateCrownSlownessAndDirections(
             continue;
         }
         std::sort(taus.begin(), taus.end());
+        if (taus.back() - taus.front() > std::max(3.5f * patch.dCushion, 15.0f)) {
+            std::fill(patch.colMult.begin(), patch.colMult.end(), 1.0f);
+            continue;
+        }
         const float tauGoal = taus[taus.size() / 2];
 
+        const float multMin = std::max(state.sMin, 0.55f);
+        const float multMax = std::min(state.sMax, 1.85f);
         for (std::size_t k = 0; k < m; ++k) {
             const float curTau = domain.tau[patch.surfGlobalIdx[k]];
             if (curTau < 0.5f * kInfinityTau) {
                 const float delta = 0.60f * (tauGoal - curTau) / std::max(patch.dCushion, 1.0e-3f);
-                patch.colMult[k] = std::clamp(patch.colMult[k] + delta, state.sMin, state.sMax);
+                patch.colMult[k] = std::clamp(patch.colMult[k] + delta, multMin, multMax);
             }
         }
 
@@ -2926,8 +3307,9 @@ BridgeDeckState buildBridgeDeckState(
     compQueue.reserve(512);
     const float slabDepthMm = std::max(1.75f * dx, 1.0f * hTarget);
     const float fullWeightDepthMm = 0.75f * dx;
+    const auto [effAxBridge, effAyBridge] = effectiveMaxClearanceSlopeXYRad(ctx);
     const float clearanceSlopeRad =
-        ToolClearanceConstraint::computeMaxClearanceSlopeRad(ctx.activeTool) +
+        std::min(effAxBridge, effAyBridge) +
         (ctx.activeTool.has_rotational_axes
              ? std::clamp(ctx.activeTool.max_angle_from_bed_normal_deg, 0.0f, 85.0f) * kDegToRad
              : 0.0f);
@@ -3489,75 +3871,11 @@ EikonalSolveResult solveConstrainedEikonal(
         // Build O(N) counting-sort hyperplane wavefront schedules for parallel TBB sweeping
         domain.buildWavefrontSchedules();
 
-        // 2. Step A: Unconstrained Eikonal Fast Sweeping (|\nabla \tau| = 1 from bed seeds)
-        notifyProgress(0.32f, "Solving initial unconstrained 3D Eikonal wavefronts...");
-        runInteriorFastSweeping(domain, 2, /*useDirectionalGuidance=*/false);
-
-        // Ensure any thin-wall sections connected only diagonally (26-neighbors) or elevated
-        // components are seeded and swept so zero interior voxels remain at `kInfinityTau`.
-        bool hasUnreachedInterior = false;
-        for (std::size_t i = 0; i < n; ++i) {
-            if (domain.isInterior[i] && domain.tau[i] >= 0.5f * kInfinityTau) {
-                hasUnreachedInterior = true;
-                break;
-            }
-        }
-        if (hasUnreachedInterior && domain.indexGrid) {
-            auto idxAcc = domain.indexGrid->getConstAccessor();
-            for (int bridgePass = 0; bridgePass < 4; ++bridgePass) {
-                bool bridgedAny = false;
-                for (std::size_t i = 0; i < n; ++i) {
-                    if (!domain.isInterior[i] || domain.tau[i] < 0.5f * kInfinityTau) {
-                        continue;
-                    }
-                    const openvdb::Coord& c = domain.coords[i];
-                    float bestBridgeTau = kInfinityTau;
-                    for (int dz = -1; dz <= 1; ++dz) {
-                        for (int dy = -1; dy <= 1; ++dy) {
-                            for (int dxOff = -1; dxOff <= 1; ++dxOff) {
-                                if (dxOff == 0 && dy == 0 && dz == 0) {
-                                    continue;
-                                }
-                                const std::int32_t nb =
-                                    idxAcc.getValue(c + openvdb::Coord(dxOff, dy, dz));
-                                if (nb < 0) {
-                                    continue;
-                                }
-                                const std::size_t u = static_cast<std::size_t>(nb);
-                                if (domain.isInterior[u] && domain.tau[u] < 0.5f * kInfinityTau) {
-                                    const float stepDist = dx * std::sqrt(static_cast<float>(
-                                        dxOff * dxOff + dy * dy + dz * dz));
-                                    bestBridgeTau = std::min(bestBridgeTau, domain.tau[u] + stepDist);
-                                }
-                            }
-                        }
-                    }
-                    if (bestBridgeTau < 0.5f * kInfinityTau) {
-                        domain.isSeed[i] = 1;
-                        domain.tau[i] = bestBridgeTau;
-                        bridgedAny = true;
-                    }
-                }
-                if (!bridgedAny) {
-                    break;
-                }
-                runInteriorFastSweeping(domain, 1, /*useDirectionalGuidance=*/false);
-            }
-
-            // Fallback for any disconnected elevated interior component: seed by axial height
-            bool fallbackSeeded = false;
-            for (std::size_t i = 0; i < n; ++i) {
-                if (domain.isInterior[i] && domain.tau[i] >= 0.5f * kInfinityTau) {
-                    const float hAxial = std::max(0.0f, axialProjections[i] - domain.minZBed);
-                    domain.isSeed[i] = 1;
-                    domain.tau[i] = hAxial;
-                    fallbackSeeded = true;
-                }
-            }
-            if (fallbackSeeded) {
-                runInteriorFastSweeping(domain, 1, /*useDirectionalGuidance=*/false);
-            }
-        }
+        // 2. Step A: Initialize \tau(x) via cone-constrained causal Eikonal wavefronts from
+        //    pinned bed seeds so bends and down-sloping runs exploit legal sloped isosurfaces
+        //    without ever inverting or violating the tool/machine cone.
+        notifyProgress(0.32f, "Initializing cone-constrained Eikonal field...");
+        initTauByConeConstrainedEikonal(domain, baseContext, axialProjections);
 
         ToolOrientationStrategy orientationStrategy;
         OverhangIslandConstraint overhangConstraint;
@@ -3622,15 +3940,17 @@ EikonalSolveResult solveConstrainedEikonal(
             runInteriorFastSweeping(domain, 2, /*useDirectionalGuidance=*/true);
             hintConstraint.enforceOnField(domain, iterCtx);
 
-            // 3e. Hard constraints always run last so soft hints can never violate clearance or causality
-            clearanceConstraint.enforceOnField(domain, iterCtx);
+            // 3e. Hard constraints always run last: keep tau non-negative, then strictly project
+            //     onto the monotone slope/clearance cone so soft hints can never cause inversions.
             overhangConstraint.enforceOnField(domain, iterCtx);
+            clearanceConstraint.enforceOnField(domain, iterCtx);
         }
 
-        notifyProgress(0.88f, "Finalizing tool orientations & anti-island causality...");
+        notifyProgress(0.88f, "Finalizing tool orientations & monotone clearance cone...");
         orientationStrategy.updateToolOrientations(domain, iterCtx);
-        clearanceConstraint.enforceOnField(domain, iterCtx);
         overhangConstraint.enforceOnField(domain, iterCtx);
+        clearanceConstraint.enforceOnField(domain, iterCtx);
+        projectTauToMonotoneSlopeCone(domain, iterCtx, 6u);
         evaluateSupportNeededAndSeedOrderField(domain, iterCtx, isTrueBedSeed);
 
         // 4. Smoothly extend \tau(x) into the exterior narrow band in parallel
@@ -3908,9 +4228,18 @@ EikonalSolveResult solveFineShellWithCoarseGuidance(
     } else {
         domain.buildWavefrontSchedules();
 
-        // Propagate arrival time into any fine-only features (such as thin fins or ribs attached
-        // to a thick core) that were narrower than the coarse grid resolution.
-        runInteriorFastSweeping(domain, 2, /*useDirectionalGuidance=*/false);
+        // Initialize any fine-only voxels unmapped by the coarse grid from axial height.
+        tbb::parallel_for(
+            tbb::blocked_range<std::size_t>(0, n, 512),
+            [&](const tbb::blocked_range<std::size_t>& r) {
+                for (std::size_t i = r.begin(); i != r.end(); ++i) {
+                    if (domain.isInterior[i] &&
+                        !domain.isPinnedSeed[i] &&
+                        domain.tau[i] >= 0.5f * kInfinityTau) {
+                        domain.tau[i] = std::max(0.0f, axialProjections[i] - domain.minZBed);
+                    }
+                }
+            });
 
         ToolOrientationStrategy orientationStrategy;
         OverhangIslandConstraint overhangConstraint;
@@ -3952,9 +4281,11 @@ EikonalSolveResult solveFineShellWithCoarseGuidance(
                 /*runUpwardSweep=*/false);
             runInteriorFastSweeping(domain, 1, /*useDirectionalGuidance=*/true);
             hintConstraint.enforceOnField(domain, iterCtx);
-            clearanceConstraint.enforceOnField(domain, iterCtx);
             overhangConstraint.enforceOnField(domain, iterCtx);
+            clearanceConstraint.enforceOnField(domain, iterCtx);
         }
+
+        projectTauToMonotoneSlopeCone(domain, iterCtx, 6u);
 
         // Smoothly blend \tau across the inner transition zone into `coarseTauSampled` so the
         // gradient across the shell-core interface is C^1-continuous.

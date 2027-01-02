@@ -213,6 +213,12 @@ public:
     /// Returns the configured order field mode (`0` = `ConstrainedNonPlanar`, `1` = `HeightOnlyPlanar`).
     std::uint8_t orderFieldMode() const noexcept;
 
+    /// Sets the maximum allowed non-planar layer slope angle (degrees) relative to the local nozzle axis.
+    void setMaxNonplanarSlopeDeg(float maxSlopeDeg) noexcept;
+
+    /// Returns the configured maximum non-planar layer slope angle (degrees).
+    float maxNonplanarSlopeDeg() const noexcept;
+
     /// Configures dual-grid multi-resolution volumetric field evaluation (coarse full-interior core
     /// + fine boundary-shell narrow band).
     void setMultiResolutionConfig(bool enabled, std::uint32_t coarseRatio) noexcept;
@@ -352,6 +358,8 @@ void set_eikonal_solver_iterations(std::uint32_t iterations);
 std::uint32_t get_eikonal_solver_iterations();
 void set_order_field_mode(std::uint8_t mode);
 std::uint8_t get_order_field_mode();
+void set_max_nonplanar_slope_deg(float max_slope_deg);
+float get_max_nonplanar_slope_deg();
 void set_multi_resolution_grid_config(bool enabled, std::uint32_t coarse_ratio);
 void set_spatial_orientation_hints(rust::Slice<const SpatialOrientationHint> hints);
 void set_overhang_orientation_bias_spec(OverhangBiasSpec spec);

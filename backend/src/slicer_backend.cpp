@@ -1094,6 +1094,7 @@ void buildObjectScalarFields(
         backend.conformalSkinSpec(),
         {},
         rec.exactSdf.get(),
+        backend.maxNonplanarSlopeDeg(),
     };
 
     for (const auto& ffiHint : backend.spatialOrientationHints()) {
@@ -1601,6 +1602,7 @@ struct SlicerBackend::Impl {
     std::uint32_t activeToolIndex = 0;
     LayerHeightSpec sliceLayerHeight{0.20f, 0.08f, 0.32f, 0.20f, 0.20f};
     std::uint8_t orderFieldMode = 0;
+    float maxNonplanarSlopeDeg = 35.0f;
     std::uint32_t eikonalSolverIterations = 4;
     bool multiResolutionEnabled = true;
     std::uint32_t multiResolutionCoarseRatio = 4;
@@ -3295,6 +3297,7 @@ bool SlicerBackend::recomputeObjectFields(
         snapshotBackend.impl_->activeToolIndex = impl_->activeToolIndex;
         snapshotBackend.impl_->sliceLayerHeight = impl_->sliceLayerHeight;
         snapshotBackend.impl_->orderFieldMode = impl_->orderFieldMode;
+        snapshotBackend.impl_->maxNonplanarSlopeDeg = impl_->maxNonplanarSlopeDeg;
         snapshotBackend.impl_->eikonalSolverIterations = impl_->eikonalSolverIterations;
         snapshotBackend.impl_->multiResolutionEnabled = impl_->multiResolutionEnabled;
         snapshotBackend.impl_->multiResolutionCoarseRatio = impl_->multiResolutionCoarseRatio;
@@ -4307,6 +4310,14 @@ void SlicerBackend::setOrderFieldMode(std::uint8_t mode) noexcept {
 
 std::uint8_t SlicerBackend::orderFieldMode() const noexcept {
     return impl_->orderFieldMode;
+}
+
+void SlicerBackend::setMaxNonplanarSlopeDeg(float maxSlopeDeg) noexcept {
+    impl_->maxNonplanarSlopeDeg = std::clamp(maxSlopeDeg, 0.0f, 85.0f);
+}
+
+float SlicerBackend::maxNonplanarSlopeDeg() const noexcept {
+    return impl_->maxNonplanarSlopeDeg;
 }
 
 void SlicerBackend::setEikonalSolverIterations(std::uint32_t iterations) noexcept {
@@ -15648,6 +15659,16 @@ void set_order_field_mode(std::uint8_t mode) {
 std::uint8_t get_order_field_mode() {
     std::lock_guard<std::mutex> lock(g_backendMutex);
     return globalBackend().orderFieldMode();
+}
+
+void set_max_nonplanar_slope_deg(float max_slope_deg) {
+    std::lock_guard<std::mutex> lock(g_backendMutex);
+    globalBackend().setMaxNonplanarSlopeDeg(max_slope_deg);
+}
+
+float get_max_nonplanar_slope_deg() {
+    std::lock_guard<std::mutex> lock(g_backendMutex);
+    return globalBackend().maxNonplanarSlopeDeg();
 }
 
 void set_eikonal_solver_iterations(std::uint32_t iterations) {

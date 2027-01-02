@@ -554,6 +554,12 @@ pub mod ffi {
         /// Retrieves the order field mode (`0` = `ConstrainedNonPlanar`, `1` = `HeightOnlyPlanar`).
         pub fn get_order_field_mode() -> u8;
 
+        /// Sets the maximum allowed non-planar layer slope angle (degrees) relative to the local nozzle axis.
+        pub fn set_max_nonplanar_slope_deg(max_slope_deg: f32);
+
+        /// Retrieves the maximum allowed non-planar layer slope angle (degrees).
+        pub fn get_max_nonplanar_slope_deg() -> f32;
+
         /// Configures dual-grid multi-resolution volumetric field evaluation (coarse full-interior core
         /// + fine boundary-shell narrow band).
         pub fn set_multi_resolution_grid_config(enabled: bool, coarse_ratio: u32);

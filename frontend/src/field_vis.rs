@@ -6826,6 +6826,262 @@ mod tests {
     }
 
     #[test]
+    fn test_constrained_eikonal_respects_slope_limit_and_never_inverts_on_curved_pipe() {
+        let _guard = TEST_BACKEND_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_cfg = SlicerConfig::default();
+
+        // 1. Verify max_nonplanar_slope_deg FFI round-trip and clamping.
+        ffi::set_max_nonplanar_slope_deg(20.0);
+        assert!((ffi::get_max_nonplanar_slope_deg() - 20.0).abs() < 1.0e-4);
+        ffi::set_max_nonplanar_slope_deg(120.0);
+        assert!((ffi::get_max_nonplanar_slope_deg() - 85.0).abs() < 1.0e-4);
+        ffi::set_max_nonplanar_slope_deg(-5.0);
+        assert!((ffi::get_max_nonplanar_slope_deg() - 0.0).abs() < 1.0e-4);
+
+        // 2. Build a watertight hollow S/U-bend pipe (outer R = 10 mm, inner R = 7 mm, wall = 3 mm).
+        let r_out = 10.0_f32;
+        let r_in = 7.0_f32;
+        let n_ring = 20usize;
+        let mut stations: Vec<(f32, f32, f32, f32)> = Vec::new();
+        // Vertical riser: x = 25, z in [0, 10]
+        for i in 0..=4 {
+            let z = 10.0 * (i as f32) / 4.0;
+            stations.push((25.0, z, 0.0, 1.0));
+        }
+        // Lower right 90° bend: center (11, 10), radius 14
+        for i in 1..=8 {
+            let th = (std::f32::consts::FRAC_PI_2) * (i as f32) / 8.0;
+            stations.push((11.0 + 14.0 * th.cos(), 10.0 + 14.0 * th.sin(), -th.sin(), th.cos()));
+        }
+        // Lower horizontal run: x from 11 to -25, z = 24
+        for i in 1..=8 {
+            let x = 11.0 - 36.0 * (i as f32) / 8.0;
+            stations.push((x, 24.0, -1.0, 0.0));
+        }
+        // Left 180° U-bend: center (-25, 42), radius 18
+        for i in 1..=14 {
+            let th = std::f32::consts::PI * (i as f32) / 14.0;
+            stations.push((-25.0 - 18.0 * th.sin(), 42.0 - 18.0 * th.cos(), -th.cos(), th.sin()));
+        }
+        // Upper horizontal run: x from -25 to +25, z = 60
+        for i in 1..=10 {
+            let x = -25.0 + 50.0 * (i as f32) / 10.0;
+            stations.push((x, 60.0, 1.0, 0.0));
+        }
+
+        let n_st = stations.len();
+        let mut positions: Vec<f32> = Vec::with_capacity(2 * n_st * n_ring * 3);
+        let mut indices: Vec<u32> = Vec::with_capacity(n_st * n_ring * 24);
+        for &(cx, cz, tx, tz) in &stations {
+            let (nx, nz) = (-tz, tx);
+            for j in 0..n_ring {
+                let a = std::f32::consts::TAU * (j as f32) / (n_ring as f32);
+                let (ca, sa) = (a.cos(), a.sin());
+                let (dx, dy, dz) = (nx * ca, sa, nz * ca);
+                positions.extend_from_slice(&[cx + r_out * dx, r_out * dy, cz + r_out * dz]);
+                positions.extend_from_slice(&[cx + r_in * dx, r_in * dy, cz + r_in * dz]);
+            }
+        }
+        let v_out = |s: usize, j: usize| -> u32 { (2 * (s * n_ring + (j % n_ring))) as u32 };
+        let v_in = |s: usize, j: usize| -> u32 { v_out(s, j) + 1 };
+        for s in 0..(n_st - 1) {
+            for j in 0..n_ring {
+                let jn = j + 1;
+                // Outer surface (outward +d)
+                indices.extend_from_slice(&[
+                    v_out(s, j),
+                    v_out(s, jn),
+                    v_out(s + 1, jn),
+                    v_out(s, j),
+                    v_out(s + 1, jn),
+                    v_out(s + 1, j),
+                ]);
+                // Inner surface (outward -d into bore)
+                indices.extend_from_slice(&[
+                    v_in(s, j),
+                    v_in(s + 1, j),
+                    v_in(s + 1, jn),
+                    v_in(s, j),
+                    v_in(s + 1, jn),
+                    v_in(s, jn),
+                ]);
+            }
+        }
+        // Start cap (s = 0, outward -T)
+        for j in 0..n_ring {
+            let jn = j + 1;
+            indices.extend_from_slice(&[
+                v_in(0, j),
+                v_in(0, jn),
+                v_out(0, jn),
+                v_in(0, j),
+                v_out(0, jn),
+                v_out(0, j),
+            ]);
+        }
+        // End cap (s = last, outward +T)
+        let last = n_st - 1;
+        for j in 0..n_ring {
+            let jn = j + 1;
+            indices.extend_from_slice(&[
+                v_in(last, j),
+                v_out(last, j),
+                v_out(last, jn),
+                v_in(last, j),
+                v_out(last, jn),
+                v_in(last, jn),
+            ]);
+        }
+
+        let part = ffi::register_triangle_mesh("test_curved_hollow_pipe", &positions, &indices);
+        assert!(part.object_id > 0);
+
+        // 3. Configure Trident 5-axis constraints matching 5-axis-benchy-and-pipe.3mf Plate 2.
+        let mut cfg = SlicerConfig::default();
+        cfg.machine.kinematics_mode = crate::config::FiveAxisKinematicsMode::FiveAxisTiltingBedAB;
+        cfg.machine.a_min_deg = -15.0;
+        cfg.machine.a_max_deg = 15.0;
+        cfg.machine.b_min_deg = -15.0;
+        cfg.machine.b_max_deg = 15.0;
+        cfg.tools[0].has_rotational_axes = true;
+        cfg.tools[0].max_angle_from_bed_normal_deg = 24.0;
+        cfg.tools[0].clearance_mode = crate::config::ClearanceProfileMode::PiecewiseXZ;
+        cfg.tools[0].clearance_profile_xz = vec![
+            crate::config::ClearancePointXZ::new(0.5, 0.0),
+            crate::config::ClearancePointXZ::new(4.0, 1.4),
+            crate::config::ClearancePointXZ::new(9.0, 3.0),
+            crate::config::ClearancePointXZ::new(35.0, 3.0),
+            crate::config::ClearancePointXZ::new(42.0, 11.0),
+            crate::config::ClearancePointXZ::new(46.0, 40.0),
+        ];
+        cfg.slicing.max_nonplanar_slope_deg = 20.0;
+        cfg.slicing.layer_height.target_mm = 0.32;
+        cfg.slicing.layer_height.min_mm = 0.08;
+        cfg.slicing.layer_height.max_mm = 0.44;
+        cfg.slicing.layer_height.first_layer_mm = 0.20;
+        cfg.slicing.layer_height.top_layer_mm = 0.18;
+        cfg.slicing.enable_auto_conformal_skin = true;
+        cfg.slicing.enable_support_generation = false;
+        cfg.eikonal.enable_overhang_orientation_bias = true;
+        cfg.eikonal.overhang_bias_weight = 0.33;
+        cfg.eikonal.orthogonal_supported_angle_deg = 30.0;
+        cfg.eikonal.orthogonal_overhang_angle_deg = 60.0;
+        cfg.eikonal.overhang_bias_transition_deg = 30.0;
+        cfg.eikonal.solver_iterations = 4;
+        crate::ui::sync_config_to_backend(&cfg);
+
+        // Apply a strong horizontal +X hint on the top-right exit flange.
+        let hints = vec![ffi::SpatialOrientationHint {
+            kind: 1,
+            position_bed: [25.0, 0.0, 60.0],
+            direction_bed: [1.0, 0.0, 0.0],
+            influence_radius_mm: 16.0,
+            weight: 0.85,
+            apply_on_surface_only: true,
+            skin_layer_count: 3,
+        }];
+        ffi::set_spatial_orientation_hints(&hints);
+        assert!(ffi::recompute_object_fields(part.object_id, 0.8, 4.0));
+
+        // 4. Sample the XZ mid-slice (y = 0, normalized_pos = 0.5) and verify monotonicity & slope cap.
+        let res_x = 96usize;
+        let slice_xz = ffi::sample_field_slice(part.object_id, "eikonal", 1, 0.5, res_x as u32);
+        assert!(slice_xz.valid);
+        let w = slice_xz.width as usize;
+        let h = slice_xz.height as usize;
+        let step_x = (slice_xz.u_vec[0] * slice_xz.u_vec[0]
+            + slice_xz.u_vec[1] * slice_xz.u_vec[1]
+            + slice_xz.u_vec[2] * slice_xz.u_vec[2])
+            .sqrt()
+            / (w as f32);
+        let step_z = (slice_xz.v_vec[0] * slice_xz.v_vec[0]
+            + slice_xz.v_vec[1] * slice_xz.v_vec[1]
+            + slice_xz.v_vec[2] * slice_xz.v_vec[2])
+            .sqrt()
+            / (h as f32);
+
+        assert!(
+            slice_xz.v_vec[2] > 0.0,
+            "Expected XZ slice v_vec to point along +Z, got {:?}",
+            slice_xz.v_vec
+        );
+        let dv_z = slice_xz.v_vec[2] / (h as f32);
+        let mut inversions = 0usize;
+        let mut slope_degs: Vec<f32> = Vec::new();
+        let mut upper_slope_degs: Vec<f32> = Vec::new();
+        for iy in 0..(h - 1) {
+            let world_z = slice_xz.origin[2] + (iy as f32 + 0.5) * dv_z;
+            for ix in 0..w {
+                let i0 = iy * w + ix;
+                let i1 = (iy + 1) * w + ix;
+                if slice_xz.sdf_values[i0] <= -0.15 && slice_xz.sdf_values[i1] <= -0.15 {
+                    let dt = slice_xz.values[i1] - slice_xz.values[i0];
+                    if dt <= 0.0 {
+                        inversions += 1;
+                    }
+                    if ix + 1 < w && slice_xz.sdf_values[i0 + 1] <= -0.15 {
+                        let dtdz = (dt / step_z).max(1.0e-5);
+                        let dtdx = (slice_xz.values[i0 + 1] - slice_xz.values[i0]) / step_x;
+                        let slope = dtdx.abs().atan2(dtdz).to_degrees();
+                        slope_degs.push(slope);
+                        if world_z >= 45.0 {
+                            upper_slope_degs.push(slope);
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            inversions, 0,
+            "Expected zero vertical tau inversions in curved hollow pipe"
+        );
+        assert!(
+            slope_degs.len() >= 20,
+            "Expected interior voxel samples in pipe XZ slice, got {}",
+            slope_degs.len()
+        );
+        assert!(
+            upper_slope_degs.len() >= 10,
+            "Expected interior voxel samples in upper pipe bend/run (Z >= 45), got {}",
+            upper_slope_degs.len()
+        );
+        slope_degs.sort_by(|a, b| a.total_cmp(b));
+        upper_slope_degs.sort_by(|a, b| a.total_cmp(b));
+        let p95_slope = slope_degs[(slope_degs.len() * 95) / 100];
+        let p99_slope = slope_degs[(slope_degs.len() * 99) / 100];
+        let upper_p99_slope = upper_slope_degs[(upper_slope_degs.len() * 99) / 100];
+        assert!(
+            p95_slope >= 12.0,
+            "Expected 95th-percentile isosurface slope >= 12.0 deg so curved pipe exploits legal tilt, got {p95_slope:.2} deg"
+        );
+        assert!(
+            p99_slope <= 24.0,
+            "Expected 99th-percentile isosurface slope <= 24.0 deg (15 deg bed tilt + ~5 deg clearance), got {p99_slope:.2} deg"
+        );
+        assert!(
+            upper_p99_slope <= 24.0,
+            "Expected upper bend/run (Z >= 45) 99th-percentile isosurface slope <= 24.0 deg, got {upper_p99_slope:.2} deg"
+        );
+
+        let selected = ffi::select_slicing_isosurfaces(part.object_id, 0.0);
+        assert!(selected.valid && !selected.layers.is_empty());
+        assert!(selected.layers[0].is_first_layer);
+        let (mut l0_min_z, mut l0_max_z) = (f32::MAX, f32::MIN);
+        for v in &selected.layers[0].vertices {
+            l0_min_z = l0_min_z.min(v.z);
+            l0_max_z = l0_max_z.max(v.z);
+        }
+        assert!(
+            l0_max_z - l0_min_z <= 0.15,
+            "Expected flat first layer on curved pipe riser, got Z=[{l0_min_z:.3}, {l0_max_z:.3}]"
+        );
+
+        ffi::set_spatial_orientation_hints(&[]);
+        crate::ui::sync_config_to_backend(&prev_cfg);
+        let _ = ffi::remove_cad_object(part.object_id);
+    }
+
+    #[test]
     fn test_shell_path_generation_monotonic_and_concentric() {
         let _guard = TEST_BACKEND_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         ffi::set_spatial_orientation_hints(&[]);
@@ -7357,7 +7613,8 @@ mod tests {
         // 2. Verify that the top layers on the single-span upper arch branches
         // (Y in [-6.5, -3.5] and Y in [17.5, 22.5]) have unbroken mesh coverage across all
         // 10 Y-bins (no missing middle sections) and toolpaths spanning their full Y extent.
-        let mut checked_top_arch_layers = 0usize;
+        let mut checked_b6_layers = 0usize;
+        let mut checked_b7_layers = 0usize;
         for (i, (l, t)) in layers.layers.iter().zip(tp.layers.iter()).enumerate() {
             let mut min_y = f32::MAX;
             let mut max_y = f32::MIN;
@@ -7371,7 +7628,12 @@ mod tests {
             let is_b6_arch = min_y >= -6.7 && max_y <= -3.3 && max_z >= 13.5;
             let is_b7_arch = min_y >= 17.3 && max_y <= 22.7 && max_z >= 13.5;
             if is_b6_arch || is_b7_arch {
-                checked_top_arch_layers += 1;
+                if is_b6_arch {
+                    checked_b6_layers += 1;
+                }
+                if is_b7_arch {
+                    checked_b7_layers += 1;
+                }
                 let y_span = (max_y - min_y).max(0.1);
                 let mut bin_counts = [0usize; 10];
                 for tri in l.indices.chunks_exact(3) {
@@ -7415,8 +7677,8 @@ mod tests {
             }
         }
         assert!(
-            checked_top_arch_layers >= 10,
-            "Expected at least 10 top arch layers on B6/B7 above Z=13.5, checked {checked_top_arch_layers}"
+            checked_b6_layers >= 2 && checked_b7_layers >= 2,
+            "Expected at least 2 top arch layers on each of B6 and B7 above Z=13.5 (Z_max=14.0, h=0.20), got B6={checked_b6_layers}, B7={checked_b7_layers}"
         );
 
         let _ = ffi::remove_cad_object(obj.object_id);
@@ -8826,7 +9088,8 @@ mod tests {
         let nx_ovh_conf_on = measure_right_wall_iso_nx(4.0, 28.0, true, 30.0, 55.0);
         let nx_ovh_forced_ortho = measure_right_wall_iso_nx(4.0, 28.0, true, 30.0, 80.0);
         assert!(
-            nx_ovh_conf_on < nx_ovh_conf_off - 0.05 && nx_ovh_forced_ortho > nx_ovh_conf_on + 0.25,
+            nx_ovh_conf_on < nx_ovh_conf_off - 0.05
+                && nx_ovh_forced_ortho > nx_ovh_conf_on + 0.25,
             "Expected steep 63.4 deg overhang (> +60 deg) to bias toward CONFORMAL (on={nx_ovh_conf_on:.4} < off={nx_ovh_conf_off:.4} and << forced_ortho={nx_ovh_forced_ortho:.4})"
         );
 

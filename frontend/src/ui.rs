@@ -11359,6 +11359,7 @@ pub fn sync_config_to_backend(config: &SlicerConfig) {
     });
 
     ffi::set_order_field_mode(config.eikonal.order_field_mode.as_u8());
+    ffi::set_max_nonplanar_slope_deg(config.slicing.max_nonplanar_slope_deg);
     ffi::set_eikonal_solver_iterations(config.eikonal.solver_iterations);
     ffi::set_multi_resolution_grid_config(
         config.eikonal.enable_multi_resolution_grid,
