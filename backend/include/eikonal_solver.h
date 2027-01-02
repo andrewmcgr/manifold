@@ -73,6 +73,8 @@ struct ActiveVolumeDomain {
     float minZBed = 0.0f;
     float maxZBed = 0.0f;
     float maxSpanMm = 1.0f;
+    /// Height above `minZBed` (mm) within which solid bed-contact columns remain pinned flat.
+    float bedPinHeightMm = 0.0f;
     openvdb::math::Transform::Ptr transform;
 
     /// Active voxel coordinates and world-space (bed-coordinate) centers.
@@ -104,8 +106,10 @@ struct ActiveVolumeDomain {
 
     /// True if voxel i is a fixed seed on the print bed (\tau = 0) or inner shell seam.
     std::vector<std::uint8_t> isSeed;
-    /// True if voxel i is a Dirichlet-pinned inner-shell boundary seed that must remain fixed
-    /// during directional guidance sweeps.
+    /// True if voxel i is a bed-contact anchor pinned to exact axial height \tau = hAxial.
+    std::vector<std::uint8_t> isBedSeed;
+    /// True if voxel i is a Dirichlet-pinned seed (bed-contact or inner-shell boundary)
+    /// that must remain fixed during directional guidance sweeps.
     std::vector<std::uint8_t> isPinnedSeed;
     /// True if voxel i belongs to the object interior or immediate boundary (\phi <= 0.75 * dx).
     std::vector<std::uint8_t> isInterior;

@@ -6536,6 +6536,296 @@ mod tests {
     }
 
     #[test]
+    fn test_five_axis_tilted_first_layer_covers_entire_bed_footprint_in_one_pass() {
+        let _guard = TEST_BACKEND_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_cfg = SlicerConfig::default();
+        crate::ui::sync_config_to_backend(&prev_cfg);
+        ffi::set_order_field_mode(0); // ConstrainedNonPlanar
+
+        let positions: [f32; 24] = [
+            -10.0, -10.0, 0.0,
+             10.0, -10.0, 0.0,
+             10.0,  10.0, 0.0,
+            -10.0,  10.0, 0.0,
+            -10.0, -10.0, 20.0,
+             10.0, -10.0, 20.0,
+             10.0,  10.0, 20.0,
+            -10.0,  10.0, 20.0,
+        ];
+        let indices: [u32; 36] = [
+            0, 2, 1, 0, 3, 2,
+            4, 5, 6, 4, 6, 7,
+            0, 1, 5, 0, 5, 4,
+            1, 2, 6, 1, 6, 5,
+            2, 3, 7, 2, 7, 6,
+            3, 0, 4, 3, 4, 7,
+        ];
+
+        let part = ffi::register_triangle_mesh("test_5axis_flat_first_layer_cube", &positions, &indices);
+        assert!(part.object_id > 0);
+
+        let tools = vec![ffi::ToolSpec {
+            id: 0,
+            name: "5AxisTest".to_string(),
+            nozzle_diameter_mm: 0.4,
+            temperature_celsius: 215.0,
+            has_rotational_axes: true,
+            max_angle_from_bed_normal_deg: 40.0,
+            clearance_profile_xz: vec![
+                ffi::ClearanceXZ { x_radius_mm: 0.5, z_height_mm: 0.0 },
+                ffi::ClearanceXZ { x_radius_mm: 3.0, z_height_mm: 6.0 },
+            ],
+            ..Default::default()
+        }];
+        ffi::set_machine_tools(&tools, 0);
+        ffi::set_eikonal_solver_iterations(4);
+        ffi::set_overhang_orientation_bias_spec(ffi::OverhangBiasSpec {
+            enabled: true,
+            weight: 0.85,
+            orthogonal_supported_angle_deg: 30.0,
+            orthogonal_overhang_angle_deg: 60.0,
+            transition_width_deg: 10.0,
+        });
+        ffi::set_slice_layer_height(ffi::LayerHeightSpec {
+            target_mm: 0.40,
+            min_mm: 0.25,
+            max_mm: 0.55,
+            first_layer_mm: 0.30,
+            top_layer_mm: 0.20,
+        });
+
+        // Apply a strong diagonal 3D orientation hint tilting upper layers toward (+10, +10, 20).
+        let hints = vec![ffi::SpatialOrientationHint {
+            kind: 1,
+            position_bed: [0.0, 0.0, 10.0],
+            direction_bed: [0.50, 0.50, 0.7071],
+            influence_radius_mm: 25.0,
+            weight: 1.0,
+            apply_on_surface_only: false,
+            skin_layer_count: 0,
+        }];
+        ffi::set_spatial_orientation_hints(&hints);
+        assert!(ffi::recompute_object_fields(part.object_id, 0.6, 4.0));
+
+        let slice_xz = ffi::sample_field_slice(part.object_id, "eikonal", 1, 0.8, 48);
+        let max_interior_tau = slice_xz
+            .values
+            .iter()
+            .zip(slice_xz.sdf_values.iter())
+            .filter(|(_, &sdf)| sdf <= 0.0)
+            .map(|(&tau, _)| tau)
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_interior_tau > 20.5,
+            "Expected upper tilted cube layers to remain tilted (max_interior_tau > 20.5), got {max_interior_tau}"
+        );
+
+        let selected = ffi::select_slicing_isosurfaces(part.object_id, 0.0);
+        assert!(selected.valid && !selected.layers.is_empty());
+        assert!(selected.layers[0].is_first_layer);
+        assert_eq!(
+            selected.layers.iter().filter(|l| l.is_first_layer).count(),
+            1,
+            "Expected exactly one first layer"
+        );
+
+        let l0 = &selected.layers[0];
+        let (mut min_x, mut max_x) = (f32::MAX, f32::MIN);
+        let (mut min_y, mut max_y) = (f32::MAX, f32::MIN);
+        let (mut min_z, mut max_z) = (f32::MAX, f32::MIN);
+        for v in &l0.vertices {
+            min_x = min_x.min(v.x);
+            max_x = max_x.max(v.x);
+            min_y = min_y.min(v.y);
+            max_y = max_y.max(v.y);
+            min_z = min_z.min(v.z);
+            max_z = max_z.max(v.z);
+        }
+        assert!(
+            min_x <= -9.0 && max_x >= 9.0 && min_y <= -9.0 && max_y >= 9.0,
+            "Expected Layer 0 to cover full bed footprint [-10,10]^2, got X=[{min_x:.2}, {max_x:.2}] Y=[{min_y:.2}, {max_y:.2}]"
+        );
+        assert!(
+            max_z - min_z <= 0.15,
+            "Expected Layer 0 to stay flat on the bed, got Z=[{min_z:.3}, {max_z:.3}] (span {:.3} mm)",
+            max_z - min_z
+        );
+
+        let tp = ffi::generate_object_shell_toolpaths(part.object_id, 0.0);
+        assert!(tp.valid && !tp.layers.is_empty());
+        let mut max_tilt_deg = 0.0f32;
+        let mut pt_count = 0usize;
+        for path in &tp.layers[0].paths {
+            for pt in &path.points {
+                let n = Vec3::new(pt.nx, pt.ny, pt.nz)
+                    .try_normalize()
+                    .unwrap_or(Vec3::Z);
+                let tilt_deg = n.dot(Vec3::Z).clamp(-1.0, 1.0).acos().to_degrees();
+                max_tilt_deg = max_tilt_deg.max(tilt_deg);
+                pt_count += 1;
+            }
+        }
+        assert!(pt_count > 0, "Expected non-empty Layer 0 toolpaths");
+        assert!(
+            max_tilt_deg <= 2.5,
+            "Expected Layer 0 toolpath nozzle axes to stay upright on the bed (<= 2.5 deg), got max {max_tilt_deg:.2} deg"
+        );
+
+        ffi::set_spatial_orientation_hints(&[]);
+        crate::ui::sync_config_to_backend(&prev_cfg);
+        let _ = ffi::remove_cad_object(part.object_id);
+    }
+
+    #[test]
+    fn test_five_axis_multi_foot_arch_merges_first_layer_into_single_pass() {
+        let _guard = TEST_BACKEND_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_cfg = SlicerConfig::default();
+        crate::ui::sync_config_to_backend(&prev_cfg);
+        ffi::set_order_field_mode(0); // ConstrainedNonPlanar
+
+        // Watertight two-legged arch extruded along Y in [-5, 5]:
+        // Left foot X in [-14, -6], right foot X in [6, 14], deck Z in [10, 14].
+        let profile_xz: [(f32, f32); 8] = [
+            (-14.0, 0.0),
+            (-6.0, 0.0),
+            (-6.0, 10.0),
+            (6.0, 10.0),
+            (6.0, 0.0),
+            (14.0, 0.0),
+            (14.0, 14.0),
+            (-14.0, 14.0),
+        ];
+        let mut positions: Vec<f32> = Vec::with_capacity(16 * 3);
+        for &(x, z) in &profile_xz {
+            positions.extend_from_slice(&[x, -5.0, z]);
+        }
+        for &(x, z) in &profile_xz {
+            positions.extend_from_slice(&[x, 5.0, z]);
+        }
+        let mut indices: Vec<u32> = Vec::new();
+        // Side walls along perimeter (CCW in XZ -> outward normal (dz, 0, -dx))
+        for i in 0..8u32 {
+            let next = (i + 1) % 8;
+            indices.extend_from_slice(&[i, i + 8, next + 8, i, next + 8, next]);
+        }
+        // Front cap (y = -5, outward normal -Y)
+        let cap_tris: [(u32, u32, u32); 6] = [
+            (0, 1, 2),
+            (0, 2, 7),
+            (7, 2, 3),
+            (7, 3, 6),
+            (3, 4, 5),
+            (3, 5, 6),
+        ];
+        for &(a, b, c) in &cap_tris {
+            indices.extend_from_slice(&[a, b, c]);
+        }
+        // Back cap (y = +5, outward normal +Y)
+        for &(a, b, c) in &cap_tris {
+            indices.extend_from_slice(&[a + 8, c + 8, b + 8]);
+        }
+
+        let part = ffi::register_triangle_mesh("test_5axis_two_foot_arch", &positions, &indices);
+        assert!(part.object_id > 0);
+
+        let tools = vec![ffi::ToolSpec {
+            id: 0,
+            name: "5AxisTest".to_string(),
+            nozzle_diameter_mm: 0.4,
+            temperature_celsius: 215.0,
+            has_rotational_axes: true,
+            max_angle_from_bed_normal_deg: 40.0,
+            clearance_profile_xz: vec![
+                ffi::ClearanceXZ { x_radius_mm: 0.5, z_height_mm: 0.0 },
+                ffi::ClearanceXZ { x_radius_mm: 3.0, z_height_mm: 6.0 },
+            ],
+            ..Default::default()
+        }];
+        ffi::set_machine_tools(&tools, 0);
+        ffi::set_eikonal_solver_iterations(4);
+        ffi::set_slice_layer_height(ffi::LayerHeightSpec {
+            target_mm: 0.40,
+            min_mm: 0.25,
+            max_mm: 0.55,
+            first_layer_mm: 0.30,
+            top_layer_mm: 0.20,
+        });
+
+        let hints = vec![ffi::SpatialOrientationHint {
+            kind: 1,
+            position_bed: [0.0, 0.0, 7.0],
+            direction_bed: [0.45, 0.0, 0.893],
+            influence_radius_mm: 28.0,
+            weight: 1.0,
+            apply_on_surface_only: false,
+            skin_layer_count: 0,
+        }];
+        ffi::set_spatial_orientation_hints(&hints);
+        assert!(ffi::recompute_object_fields(part.object_id, 0.6, 4.0));
+
+        let selected = ffi::select_slicing_isosurfaces(part.object_id, 0.0);
+        assert!(selected.valid && !selected.layers.is_empty());
+        assert_eq!(
+            selected.layers.iter().filter(|l| l.is_first_layer).count(),
+            1,
+            "Expected coplanar bed-anchored first layers of both feet to merge into a single Layer 0"
+        );
+        assert!(selected.layers[0].is_first_layer);
+
+        let l0 = &selected.layers[0];
+        let mut has_left = false;
+        let mut has_right = false;
+        let (mut min_x, mut max_x) = (f32::MAX, f32::MIN);
+        let (mut min_z, mut max_z) = (f32::MAX, f32::MIN);
+        for v in &l0.vertices {
+            if v.x < -7.0 {
+                has_left = true;
+            }
+            if v.x > 7.0 {
+                has_right = true;
+            }
+            min_x = min_x.min(v.x);
+            max_x = max_x.max(v.x);
+            min_z = min_z.min(v.z);
+            max_z = max_z.max(v.z);
+        }
+        assert!(
+            has_left && has_right && min_x <= -13.0 && max_x >= 13.0,
+            "Expected Layer 0 mesh to cover both arch feet, got X=[{min_x:.2}, {max_x:.2}]"
+        );
+        assert!(
+            max_z - min_z <= 0.15,
+            "Expected merged Layer 0 to stay flat on the bed, got Z=[{min_z:.3}, {max_z:.3}] (span {:.3} mm)",
+            max_z - min_z
+        );
+
+        let tp = ffi::generate_object_shell_toolpaths(part.object_id, 0.0);
+        assert!(tp.valid && !tp.layers.is_empty());
+        let mut tp_left = false;
+        let mut tp_right = false;
+        for path in &tp.layers[0].paths {
+            if path.feature_kind == 0 {
+                for pt in &path.points {
+                    if pt.x < -7.0 {
+                        tp_left = true;
+                    }
+                    if pt.x > 7.0 {
+                        tp_right = true;
+                    }
+                }
+            }
+        }
+        assert!(
+            tp_left && tp_right,
+            "Expected Layer 0 outer wall toolpaths on both arch feet (left={tp_left}, right={tp_right})"
+        );
+
+        ffi::set_spatial_orientation_hints(&[]);
+        crate::ui::sync_config_to_backend(&prev_cfg);
+        let _ = ffi::remove_cad_object(part.object_id);
+    }
+
+    #[test]
     fn test_shell_path_generation_monotonic_and_concentric() {
         let _guard = TEST_BACKEND_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         ffi::set_spatial_orientation_hints(&[]);
@@ -6712,17 +7002,18 @@ mod tests {
     fn test_tilted_isosurface_open_and_closed_walls() {
         let _guard = TEST_BACKEND_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
-        // Build a wedge/tapered block with a tilted orientation hint so non-planar isosurfaces
-        // slice obliquely across the outer shell and produce both open and closed wall paths.
+        // Build a tapered overhanging wedge with a tilted orientation hint so Layer 0 prints flat
+        // across the bed while tilted upper layers produce both closed wall loops and open wall
+        // paths where supported walls terminate at the overhang boundary.
         let positions: [f32; 24] = [
-            -8.0, -5.0, 0.0,
-             8.0, -5.0, 0.0,
-             8.0,  5.0, 0.0,
-            -8.0,  5.0, 0.0,
-            -8.0, -1.2, 10.0,
-             8.0, -1.2, 10.0,
-             8.0,  1.2, 10.0,
-            -8.0,  1.2, 10.0,
+             -8.0, -5.0,  0.0,
+              8.0, -5.0,  0.0,
+              8.0,  5.0,  0.0,
+             -8.0,  5.0,  0.0,
+            -20.0, -1.2, 10.0,
+              8.0, -1.2, 10.0,
+              8.0,  1.2, 10.0,
+            -20.0,  1.2, 10.0,
         ];
         let indices: [u32; 36] = [
             0, 2, 1, 0, 3, 2,

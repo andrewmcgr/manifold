@@ -661,9 +661,11 @@ void ActiveVolumeDomain::initializeFromSdfGrid(
     toolTiltDeg.clear();
     supportNeeded.clear();
     isSeed.clear();
+    isBedSeed.clear();
     isPinnedSeed.clear();
     isInterior.clear();
     neighbors6.clear();
+    bedPinHeightMm = 0.0f;
 
     coords.reserve(activeCount);
     posBed.reserve(activeCount);
@@ -698,6 +700,7 @@ void ActiveVolumeDomain::initializeFromSdfGrid(
     toolTiltDeg.assign(n, 0.0f);
     supportNeeded.assign(n, 0.0f);
     isSeed.assign(n, 0);
+    isBedSeed.assign(n, 0);
     isPinnedSeed.assign(n, 0);
     isInterior.assign(n, 0);
     neighbors6.resize(n);
@@ -913,6 +916,11 @@ void ToolOrientationStrategy::updateToolOrientations(
                     std::max(0.0f, dot3(domain.posBed[i], bedNormal) - domain.minZBed);
                 const float gammaMaxRad =
                     computeBedSafeTiltRad(ctx.activeTool, hBedMm, maxAngleRad);
+                if (i < domain.isBedSeed.size() && domain.isBedSeed[i]) {
+                    localMaxTiltRad[i] = 0.0f;
+                    clampedAxes[i] = bedNormal;
+                    continue;
+                }
                 localMaxTiltRad[i] = gammaMaxRad;
 
                 std::array<float, 3> desiredAxis = bedNormal;
@@ -1120,7 +1128,7 @@ void ToolClearanceConstraint::applyPreSweepModifiers(
         tbb::blocked_range<std::size_t>(0, n, 512),
         [&](const tbb::blocked_range<std::size_t>& r) {
             for (std::size_t i = r.begin(); i != r.end(); ++i) {
-                if (!domain.isInterior[i]) {
+                if (!domain.isInterior[i] || (i < domain.isBedSeed.size() && domain.isBedSeed[i])) {
                     continue;
                 }
                 const auto& aAxis = domain.toolAxis[i];
@@ -1168,7 +1176,7 @@ void ToolClearanceConstraint::enforceOnField(
         [&](const tbb::blocked_range<std::size_t>& r) {
             bool localViol = false;
             for (std::size_t i = r.begin(); i != r.end(); ++i) {
-                if (!domain.isInterior[i]) {
+                if (!domain.isInterior[i] || (i < domain.isBedSeed.size() && domain.isBedSeed[i])) {
                     continue;
                 }
                 const auto& aAxis = domain.toolAxis[i];
@@ -1258,6 +1266,13 @@ void OverhangIslandConstraint::applyPreSweepModifiers(
                 domain.slowness[i] =
                     (i < domain.baseSlowness.size()) ? domain.baseSlowness[i] : 1.0f;
                 if (!domain.isInterior[i]) {
+                    continue;
+                }
+
+                if (i < domain.isBedSeed.size() && domain.isBedSeed[i]) {
+                    const NozzleBasis bedFrame =
+                        ctx.backend.queryNozzleFrame(domain.posBed[i], {1.0f, 0.0f, 0.0f});
+                    domain.targetDir[i] = bedFrame.nozzle_axis;
                     continue;
                 }
 
@@ -1376,7 +1391,8 @@ void OverhangIslandConstraint::applyPreSweepModifiers(
                     ctx.backend.queryNozzleFrame(domain.posBed[i], {1.0f, 0.0f, 0.0f});
                 const float hBed =
                     std::max(0.0f, dot3(domain.posBed[i], baseFrame.nozzle_axis) - domain.minZBed);
-                const float bedFactor = smoothstep01(1.5f * dx, 3.5f * dx, hBed);
+                const float bedPinH = std::max(1.5f * dx, domain.bedPinHeightMm);
+                const float bedFactor = smoothstep01(bedPinH, bedPinH + 2.0f * dx, hBed);
                 if (bedFactor <= 1.0e-4f) {
                     continue;
                 }
@@ -1447,24 +1463,34 @@ void OverhangIslandConstraint::enforceOnField(
 
     // Shift interior \tau so that the earliest bed seed voxel starts at \tau = 0
     // while allowing tilted layers across the bed to have \tau >= 0.
-    // Ignore pinned inner-core boundary seeds (`isPinnedSeed`) when computing `minSeedTau`.
-    float minSeedTau = std::numeric_limits<float>::max();
-    for (std::size_t i = 0; i < n; ++i) {
-        if (domain.isSeed[i] && !domain.isPinnedSeed[i] && domain.tau[i] < 0.5f * kInfinityTau) {
-            minSeedTau = std::min(minSeedTau, domain.tau[i]);
+    // When true bed-contact seeds exist (`isBedSeed`), they are already pinned at exact
+    // axial height \tau = hAxial >= 0 starting at 0, so do not shift the field.
+    bool anyBedSeed = false;
+    for (std::size_t i = 0; i < n && i < domain.isBedSeed.size(); ++i) {
+        if (domain.isBedSeed[i]) {
+            anyBedSeed = true;
+            break;
         }
     }
-    if (minSeedTau < 0.5f * kInfinityTau && std::abs(minSeedTau) > 1.0e-6f) {
-        tbb::parallel_for(
-            tbb::blocked_range<std::size_t>(0, n, 512),
-            [&](const tbb::blocked_range<std::size_t>& r) {
-                for (std::size_t i = r.begin(); i != r.end(); ++i) {
-                    if (domain.isInterior[i] && !domain.isPinnedSeed[i] &&
-                        domain.tau[i] < 0.5f * kInfinityTau) {
-                        domain.tau[i] = std::max(0.0f, domain.tau[i] - minSeedTau);
+    if (!anyBedSeed) {
+        float minSeedTau = std::numeric_limits<float>::max();
+        for (std::size_t i = 0; i < n; ++i) {
+            if (domain.isSeed[i] && !domain.isPinnedSeed[i] && domain.tau[i] < 0.5f * kInfinityTau) {
+                minSeedTau = std::min(minSeedTau, domain.tau[i]);
+            }
+        }
+        if (minSeedTau < 0.5f * kInfinityTau && std::abs(minSeedTau) > 1.0e-6f) {
+            tbb::parallel_for(
+                tbb::blocked_range<std::size_t>(0, n, 512),
+                [&](const tbb::blocked_range<std::size_t>& r) {
+                    for (std::size_t i = r.begin(); i != r.end(); ++i) {
+                        if (domain.isInterior[i] && !domain.isPinnedSeed[i] &&
+                            domain.tau[i] < 0.5f * kInfinityTau) {
+                            domain.tau[i] = std::max(0.0f, domain.tau[i] - minSeedTau);
+                        }
                     }
-                }
-            });
+                });
+        }
     }
 
     const float dx = static_cast<float>(domain.voxelSize);
@@ -1528,7 +1554,7 @@ void OverhangIslandConstraint::enforceOnField(
         tbb::blocked_range<std::size_t>(0, n, 512),
         [&](const tbb::blocked_range<std::size_t>& r) {
             for (std::size_t i = r.begin(); i != r.end(); ++i) {
-                if (domain.isInterior[i] && settled[i]) {
+                if (domain.isInterior[i] && settled[i] && !domain.isPinnedSeed[i]) {
                     domain.tau[i] = causalTau[i];
                 }
             }
@@ -1673,6 +1699,15 @@ void OrientationHintConstraint::applyPreSweepModifiers(
     }
 
     const std::size_t n = domain.coords.size();
+    const float dx = static_cast<float>(domain.voxelSize);
+    const float bedPinH = std::max(1.5f * dx, domain.bedPinHeightMm);
+    const float bedTransTop = bedPinH + 1.0f * dx;
+    auto smoothstep01 = [](float edge0, float edge1, float x) noexcept -> float {
+        const float span = std::max(edge1 - edge0, 1.0e-4f);
+        const float u = std::clamp((x - edge0) / span, 0.0f, 1.0f);
+        return u * u * (3.0f - 2.0f * u);
+    };
+
     std::vector<std::array<float, 3>> directHintDir(n, {0.0f, 0.0f, 1.0f});
     std::vector<std::array<float, 3>> baseDirs = domain.targetDir;
     std::vector<float> directWeight(n, 0.0f);
@@ -1684,12 +1719,29 @@ void OrientationHintConstraint::applyPreSweepModifiers(
                 if (!domain.isInterior[i]) {
                     continue;
                 }
+                const NozzleBasis bedFrame =
+                    ctx.backend.queryNozzleFrame(domain.posBed[i], {1.0f, 0.0f, 0.0f});
+                const std::array<float, 3> bedNormal = bedFrame.nozzle_axis;
+                const float hBed =
+                    std::max(0.0f, dot3(domain.posBed[i], bedNormal) - domain.minZBed);
+                const float bedFactor = smoothstep01(bedPinH, bedTransTop, hBed);
+                if ((i < domain.isBedSeed.size() && domain.isBedSeed[i]) || bedFactor <= 1.0e-4f) {
+                    directWeight[i] = 0.0f;
+                    directHintDir[i] = bedNormal;
+                    baseDirs[i] = bedNormal;
+                    domain.targetDir[i] = bedNormal;
+                    continue;
+                }
                 std::array<float, 3> hDir = domain.targetDir[i];
-                const float w = evaluateSoftHintAtVoxel(domain, ctx, i, hDir);
+                const float w = evaluateSoftHintAtVoxel(domain, ctx, i, hDir) * bedFactor;
                 directHintDir[i] = hDir;
                 directWeight[i] = w;
                 if (w > 1.0e-4f) {
-                    domain.targetDir[i] = hDir;
+                    domain.targetDir[i] = normalize3(
+                        {(1.0f - bedFactor) * bedNormal[0] + bedFactor * hDir[0],
+                         (1.0f - bedFactor) * bedNormal[1] + bedFactor * hDir[1],
+                         (1.0f - bedFactor) * bedNormal[2] + bedFactor * hDir[2]},
+                        bedNormal);
                 }
             }
         });
@@ -1703,6 +1755,10 @@ void OrientationHintConstraint::applyPreSweepModifiers(
         const std::size_t count = endOff - beginOff;
 
         auto diffuseVoxel = [&](std::size_t idx) {
+            if (idx < domain.isBedSeed.size() && domain.isBedSeed[idx]) {
+                domain.targetDir[idx] = baseDirs[idx];
+                return;
+            }
             const float wDirect = directWeight[idx];
             if (wDirect >= 0.92f) {
                 domain.targetDir[idx] = directHintDir[idx];
@@ -1757,6 +1813,36 @@ void OrientationHintConstraint::applyPreSweepModifiers(
             }
         }
     }
+
+    // Smoothly ramp diffused hints down to the nominal bed normal above the pinned bed slab.
+    tbb::parallel_for(
+        tbb::blocked_range<std::size_t>(0, n, 512),
+        [&](const tbb::blocked_range<std::size_t>& r) {
+            for (std::size_t i = r.begin(); i != r.end(); ++i) {
+                if (!domain.isInterior[i]) {
+                    continue;
+                }
+                const NozzleBasis bedFrame =
+                    ctx.backend.queryNozzleFrame(domain.posBed[i], {1.0f, 0.0f, 0.0f});
+                const std::array<float, 3> bedNormal = bedFrame.nozzle_axis;
+                const float hBed =
+                    std::max(0.0f, dot3(domain.posBed[i], bedNormal) - domain.minZBed);
+                if (hBed >= bedTransTop) {
+                    continue;
+                }
+                if (i < domain.isBedSeed.size() && domain.isBedSeed[i]) {
+                    domain.targetDir[i] = bedNormal;
+                    continue;
+                }
+                const float bedFactor = smoothstep01(bedPinH, bedTransTop, hBed);
+                const auto& curDir = domain.targetDir[i];
+                domain.targetDir[i] = normalize3(
+                    {(1.0f - bedFactor) * bedNormal[0] + bedFactor * curDir[0],
+                     (1.0f - bedFactor) * bedNormal[1] + bedFactor * curDir[1],
+                     (1.0f - bedFactor) * bedNormal[2] + bedFactor * curDir[2]},
+                    bedNormal);
+            }
+        });
 }
 
 void OrientationHintConstraint::enforceOnField(
@@ -2683,7 +2769,7 @@ void updateCrownSlownessAndDirections(
         [&](const tbb::blocked_range<std::size_t>& r) {
             for (std::size_t i = r.begin(); i != r.end(); ++i) {
                 const int pId = state.voxelPatchId[i];
-                if (pId < 0) {
+                if (pId < 0 || (i < domain.isBedSeed.size() && domain.isBedSeed[i])) {
                     continue;
                 }
                 const auto& patch = state.patches[static_cast<std::size_t>(pId)];
@@ -3229,6 +3315,82 @@ void applyBridgeDeckDirections(
     }
 }
 
+/// Pins true bed-contact voxels (and solid columns directly resting on them up to the
+/// first-layer adhesion slab) to exact axial height `\tau = hAxial` so directional sweeps,
+/// overhang bias, and orientation hints never tilt the first layer off the build plate.
+void pinBedContactVoxels(
+    ActiveVolumeDomain& domain,
+    const EikonalSolverContext& ctx,
+    const std::vector<float>& axialProjections,
+    float seedHeightCutoff,
+    std::vector<std::uint8_t>& isTrueBedSeed)
+{
+    const std::size_t n = domain.coords.size();
+    const float dx = static_cast<float>(domain.voxelSize);
+    const float hFirst = std::clamp(ctx.layerHeight.first_layer_mm, 0.05f, 2.0f);
+    const float bedPinHeightMm = std::max(seedHeightCutoff, hFirst + 1.0f * dx);
+    domain.bedPinHeightMm = bedPinHeightMm;
+
+    // Pass 1: direct bed-contact voxels within `seedHeightCutoff`.
+    for (std::size_t i = 0; i < n; ++i) {
+        if (!domain.isInterior[i]) {
+            continue;
+        }
+        const float hAxial = axialProjections[i] - domain.minZBed;
+        if (hAxial <= seedHeightCutoff) {
+            domain.isSeed[i] = 1;
+            domain.isBedSeed[i] = 1;
+            domain.isPinnedSeed[i] = 1;
+            isTrueBedSeed[i] = 1;
+            domain.tau[i] = std::max(0.0f, hAxial);
+        }
+    }
+
+    // Pass 2: propagate bed pinning upward only along solid columns resting on a bed seed,
+    // so floating overhangs/arches slightly above the bed are never prematurely pinned.
+    if (bedPinHeightMm > seedHeightCutoff + 1.0e-4f && domain.indexGrid) {
+        std::vector<std::size_t> slabCandidates;
+        slabCandidates.reserve(n / 8 + 64);
+        for (std::size_t i = 0; i < n; ++i) {
+            if (!domain.isInterior[i] || domain.isBedSeed[i]) {
+                continue;
+            }
+            const float hAxial = axialProjections[i] - domain.minZBed;
+            if (hAxial > seedHeightCutoff && hAxial <= bedPinHeightMm) {
+                slabCandidates.push_back(i);
+            }
+        }
+        std::sort(
+            slabCandidates.begin(),
+            slabCandidates.end(),
+            [&](std::size_t a, std::size_t b) {
+                return axialProjections[a] < axialProjections[b];
+            });
+
+        auto idxAcc = domain.indexGrid->getConstAccessor();
+        for (const std::size_t i : slabCandidates) {
+            const NozzleBasis bedFrame =
+                ctx.backend.queryNozzleFrame(domain.posBed[i], {1.0f, 0.0f, 0.0f});
+            const std::array<float, 3> bedNormal = bedFrame.nozzle_axis;
+            const openvdb::Vec3d belowWorld(
+                static_cast<double>(domain.posBed[i][0] - dx * bedNormal[0]),
+                static_cast<double>(domain.posBed[i][1] - dx * bedNormal[1]),
+                static_cast<double>(domain.posBed[i][2] - dx * bedNormal[2]));
+            const std::int32_t nb =
+                idxAcc.getValue(domain.transform->worldToIndexCellCentered(belowWorld));
+            if (nb >= 0 &&
+                static_cast<std::size_t>(nb) < domain.isBedSeed.size() &&
+                domain.isBedSeed[static_cast<std::size_t>(nb)] != 0) {
+                const float hAxial = axialProjections[i] - domain.minZBed;
+                domain.isSeed[i] = 1;
+                domain.isBedSeed[i] = 1;
+                domain.isPinnedSeed[i] = 1;
+                domain.tau[i] = std::max(0.0f, hAxial);
+            }
+        }
+    }
+}
+
 } // namespace
 
 EikonalSolveResult solveConstrainedEikonal(
@@ -3305,17 +3467,7 @@ EikonalSolveResult solveConstrainedEikonal(
     }
 
     std::vector<std::uint8_t> isTrueBedSeed(n, 0);
-    for (std::size_t i = 0; i < n; ++i) {
-        if (!domain.isInterior[i]) {
-            continue;
-        }
-        const float hAxial = axialProjections[i] - domain.minZBed;
-        if (hAxial <= seedHeightCutoff) {
-            domain.isSeed[i] = 1;
-            isTrueBedSeed[i] = 1;
-            domain.tau[i] = std::max(0.0f, hAxial);
-        }
-    }
+    pinBedContactVoxels(domain, baseContext, axialProjections, seedHeightCutoff, isTrueBedSeed);
 
     bool hasCrownSlowness = false;
     if (baseContext.heightOnlyOrderField) {
@@ -3707,15 +3859,9 @@ EikonalSolveResult solveFineShellWithCoarseGuidance(
     domain.minZBed = minInteriorAxialProj;
 
     std::vector<std::uint8_t> isTrueBedSeed(n, 0);
+    pinBedContactVoxels(domain, baseContext, axialProjections, seedHeightCutoff, isTrueBedSeed);
     for (std::size_t i = 0; i < n; ++i) {
-        if (!domain.isInterior[i]) {
-            continue;
-        }
-        const float hAxial = axialProjections[i] - domain.minZBed;
-        if (hAxial <= seedHeightCutoff) {
-            domain.isSeed[i] = 1;
-            isTrueBedSeed[i] = 1;
-            domain.tau[i] = std::max(0.0f, hAxial);
+        if (!domain.isInterior[i] || domain.isBedSeed[i]) {
             continue;
         }
 
@@ -3819,6 +3965,7 @@ EikonalSolveResult solveFineShellWithCoarseGuidance(
             [&](const tbb::blocked_range<std::size_t>& r) {
                 for (std::size_t i = r.begin(); i != r.end(); ++i) {
                     if (!domain.isInterior[i] ||
+                        domain.isPinnedSeed[i] ||
                         domain.tau[i] >= 0.5f * kInfinityTau ||
                         coarseTauSampled[i] < 0.0f) {
                         continue;

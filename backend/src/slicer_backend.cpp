@@ -12028,6 +12028,91 @@ SelectedIsosurfacesResult SlicerBackend::selectSlicingIsosurfaces(
         }
     }
 
+    // ------------------------------------------------------------------------
+    // 5d. Merge coplanar bed-anchored root-branch first layers into Layer 0
+    // ------------------------------------------------------------------------
+    {
+        float minFirstIso = std::numeric_limits<float>::max();
+        for (const auto& layer : extractedLayers) {
+            if (layer.is_first_layer && !layer.vertices.empty() && layer.indices.size() >= 3) {
+                minFirstIso = std::min(minFirstIso, layer.isovalue);
+            }
+        }
+        if (minFirstIso < std::numeric_limits<float>::max()) {
+            const float firstMergeTol = std::max(0.05f, 0.35f * hFirst);
+            std::vector<std::size_t> mergeIndices;
+            for (std::size_t i = 0; i < extractedLayers.size(); ++i) {
+                const auto& layer = extractedLayers[i];
+                if (layer.is_first_layer &&
+                    !layer.vertices.empty() &&
+                    layer.indices.size() >= 3 &&
+                    std::abs(layer.isovalue - minFirstIso) <= firstMergeTol) {
+                    mergeIndices.push_back(i);
+                }
+            }
+            if (mergeIndices.size() >= 2) {
+                std::vector<std::uint8_t> skipMerged(extractedLayers.size(), 0);
+                for (std::size_t m = 1; m < mergeIndices.size(); ++m) {
+                    skipMerged[mergeIndices[m]] = 1;
+                }
+
+                SelectedLayerInfo merged = std::move(extractedLayers[mergeIndices[0]]);
+                double totalTris = static_cast<double>(merged.indices.size() / 3);
+                double weightedMeanH = totalTris * static_cast<double>(merged.mean_thickness_mm);
+
+                for (std::size_t m = 1; m < mergeIndices.size(); ++m) {
+                    const auto& src = extractedLayers[mergeIndices[m]];
+                    const std::uint32_t baseV =
+                        static_cast<std::uint32_t>(merged.vertices.size());
+                    merged.vertices.reserve(merged.vertices.size() + src.vertices.size());
+                    for (const auto& v : src.vertices) {
+                        merged.vertices.push_back(v);
+                    }
+                    merged.indices.reserve(merged.indices.size() + src.indices.size());
+                    for (const std::uint32_t vIdx : src.indices) {
+                        merged.indices.push_back(vIdx + baseV);
+                    }
+                    merged.contour_segments.reserve(
+                        merged.contour_segments.size() + src.contour_segments.size());
+                    for (const float cVal : src.contour_segments) {
+                        merged.contour_segments.push_back(cVal);
+                    }
+                    merged.min_thickness_mm =
+                        std::min(merged.min_thickness_mm, src.min_thickness_mm);
+                    merged.max_thickness_mm =
+                        std::max(merged.max_thickness_mm, src.max_thickness_mm);
+                    merged.is_top_layer = merged.is_top_layer && src.is_top_layer;
+
+                    const double srcTris = static_cast<double>(src.indices.size() / 3);
+                    totalTris += srcTris;
+                    weightedMeanH += srcTris * static_cast<double>(src.mean_thickness_mm);
+                }
+
+                merged.isovalue = minFirstIso;
+                if (totalTris > 0.0) {
+                    merged.mean_thickness_mm = static_cast<float>(weightedMeanH / totalTris);
+                }
+
+                std::vector<SelectedLayerInfo> compacted;
+                compacted.reserve(extractedLayers.size() - (mergeIndices.size() - 1));
+                for (std::size_t i = 0; i < extractedLayers.size(); ++i) {
+                    if (skipMerged[i]) {
+                        continue;
+                    }
+                    if (i == mergeIndices[0]) {
+                        compacted.push_back(std::move(merged));
+                    } else {
+                        compacted.push_back(std::move(extractedLayers[i]));
+                    }
+                }
+                for (std::size_t i = 0; i < compacted.size(); ++i) {
+                    compacted[i].layer_index = static_cast<std::uint32_t>(i);
+                }
+                extractedLayers = std::move(compacted);
+            }
+        }
+    }
+
     result.valid = true;
     result.branch_count = static_cast<std::uint32_t>(branches.size());
     result.layers.reserve(extractedLayers.size());
